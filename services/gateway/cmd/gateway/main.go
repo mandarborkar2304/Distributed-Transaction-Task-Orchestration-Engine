@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -64,20 +65,22 @@ func main() {
 
 	// Real-time architecture visualizer & simulation console.
 	mux.HandleFunc("GET /demo", func(w http.ResponseWriter, r *http.Request) {
-		candidates := []string{
-			"web/index.html",
-			"../../web/index.html",
-			"../web/index.html",
-			"/workspaces/Distributed-Transaction-Task-Orchestration-Engine/web/index.html",
-		}
-		for _, p := range candidates {
-			if data, err := os.ReadFile(p); err == nil {
-				w.Header().Set("Content-Type", "text/html; charset=utf-8")
-				w.Write(data) //nolint:errcheck
-				return
-			}
-		}
-		http.Error(w, "Demo visualizer not found", http.StatusNotFound)
+		serveWebAsset(w, "index.html", "text/html; charset=utf-8")
+	})
+	mux.HandleFunc("GET /demo/", func(w http.ResponseWriter, r *http.Request) {
+		serveWebAsset(w, "index.html", "text/html; charset=utf-8")
+	})
+	mux.HandleFunc("GET /styles.css", func(w http.ResponseWriter, r *http.Request) {
+		serveWebAsset(w, "styles.css", "text/css; charset=utf-8")
+	})
+	mux.HandleFunc("GET /demo/styles.css", func(w http.ResponseWriter, r *http.Request) {
+		serveWebAsset(w, "styles.css", "text/css; charset=utf-8")
+	})
+	mux.HandleFunc("GET /app.js", func(w http.ResponseWriter, r *http.Request) {
+		serveWebAsset(w, "app.js", "application/javascript; charset=utf-8")
+	})
+	mux.HandleFunc("GET /demo/app.js", func(w http.ResponseWriter, r *http.Request) {
+		serveWebAsset(w, "app.js", "application/javascript; charset=utf-8")
 	})
 
 	srv := &http.Server{
@@ -106,6 +109,23 @@ func main() {
 		logger.Error("graceful shutdown failed", "err", err)
 	}
 	logger.Info("gateway stopped")
+}
+
+func serveWebAsset(w http.ResponseWriter, filename, contentType string) {
+	baseDirs := []string{
+		"web",
+		"../../web",
+		"../web",
+		"/workspaces/Distributed-Transaction-Task-Orchestration-Engine/web",
+	}
+	for _, dir := range baseDirs {
+		if data, err := os.ReadFile(filepath.Join(dir, filename)); err == nil {
+			w.Header().Set("Content-Type", contentType)
+			w.Write(data) //nolint:errcheck
+			return
+		}
+	}
+	http.Error(w, "Demo visualizer asset not found", http.StatusNotFound)
 }
 
 func envOr(key, fallback string) string {
