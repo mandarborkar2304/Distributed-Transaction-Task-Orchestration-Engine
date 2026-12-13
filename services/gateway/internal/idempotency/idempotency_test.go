@@ -75,8 +75,13 @@ func TestRedisFastPathTTL(t *testing.T) {
 		t.Fatalf("payload mismatch: expected %s, got %s", payload, val)
 	}
 
-	// Clean up test key
-	_ = rc.DeleteLock(ctx, key)
+	// Clean up test key and confirm eviction
+	if err := rc.DeleteIdempotencyKey(ctx, key); err != nil {
+		t.Fatalf("DeleteIdempotencyKey failed: %v", err)
+	}
+	if _, hit, err := rc.GetIdempotencyKey(ctx, key); err != nil || hit {
+		t.Fatalf("expected cache miss after DeleteIdempotencyKey, hit=%v err=%v", hit, err)
+	}
 }
 
 // TestConcurrentIdempotency100Goroutines concurrently fires 100 goroutines submitting
@@ -220,5 +225,92 @@ func TestConcurrentIdempotency100Goroutines(t *testing.T) {
 	}
 	if taskCount != 1 {
 		t.Fatalf("database invariant violated: expected 1 task in job_tasks table, got %d", taskCount)
+	}
+}
+
+// TestCreateJobValidationAndGetJob verifies POST /v1/jobs input validation and GET /v1/jobs/{id}.
+func TestCreateJobValidationAndGetJob(t *testing.T) {
+	ctx := context.Background()
+
+	pool, err := db.New(ctx, getTestDSN())
+	if err != nil {
+		t.Fatalf("PostgreSQL connect failed: %v", err)
+	}
+	defer pool.Close()
+
+	rc := cache.New(getTestRedisAddr())
+	defer rc.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/jobs", idempotency.NewHandler(pool, rc, nil))
+	mux.HandleFunc("GET /v1/jobs/{id}", idempotency.NewGetJobHandler(pool, nil))
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. Missing job_type / handler_name -> 400
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/jobs", bytes.NewReader([]byte(`{"job_type":"","handler_name":"compute_handler"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "invalid-req-"+uuid.NewString())
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST invalid request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty job_type, got %d", resp.StatusCode)
+	}
+
+	// 2. Valid POST -> 202, then GET /v1/jobs/{id} -> 200
+	key := "get-job-test-" + uuid.NewString()
+	defer func() { _ = rc.DeleteIdempotencyKey(ctx, key) }()
+
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/jobs", bytes.NewReader([]byte(`{"job_type":"compute","handler_name":"compute_handler"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", key)
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("POST valid request failed: %v", err)
+	}
+	var created model.JobResponse
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", resp.StatusCode)
+	}
+	defer func() { _ = pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1`, created.JobID) }()
+
+	getResp, err := client.Get(server.URL + "/v1/jobs/" + created.JobID)
+	if err != nil {
+		t.Fatalf("GET /v1/jobs/{id} failed: %v", err)
+	}
+	var fetched map[string]any
+	_ = json.NewDecoder(getResp.Body).Decode(&fetched)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /v1/jobs/{id}, got %d", getResp.StatusCode)
+	}
+	if fetched["id"] != created.JobID || fetched["job_type"] != "compute" {
+		t.Fatalf("unexpected GET payload: %+v", fetched)
+	}
+
+	// 3. Invalid UUID -> 400; missing UUID -> 404
+	badResp, err := client.Get(server.URL + "/v1/jobs/not-a-uuid")
+	if err != nil {
+		t.Fatalf("GET invalid uuid failed: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid UUID, got %d", badResp.StatusCode)
+	}
+
+	missResp, err := client.Get(server.URL + "/v1/jobs/" + uuid.NewString())
+	if err != nil {
+		t.Fatalf("GET missing uuid failed: %v", err)
+	}
+	missResp.Body.Close()
+	if missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing UUID, got %d", missResp.StatusCode)
 	}
 }

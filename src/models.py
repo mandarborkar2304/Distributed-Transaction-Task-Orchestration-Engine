@@ -30,7 +30,7 @@ class Job(Base):
     __tablename__ = "jobs"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    idempotency_key = Column(String(128), unique=True, nullable=False)
+    idempotency_key = Column(String(128), nullable=False)
     job_type = Column(String(64), nullable=False)
     status = Column(Enum(TaskStatus), nullable=False, default=TaskStatus.PENDING)
     created_at = Column(TIMESTAMP(timezone=True), default=utc_now, nullable=False)
@@ -50,9 +50,10 @@ class JobTask(Base):
     job_id = Column(UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False)
     handler_name = Column(String(64), nullable=False)
     status = Column(Enum(TaskStatus), nullable=False, default=TaskStatus.PENDING)
-    payload = Column(JSONB, nullable=False, default={})
+    payload = Column(JSONB, nullable=False, default=dict)
     retry_count = Column(Integer, nullable=False, default=0)
     max_retries = Column(Integer, nullable=False, default=3)
+    next_run_at = Column(TIMESTAMP(timezone=True), nullable=True)
     locked_by = Column(String(64), nullable=True)
     heartbeat_at = Column(TIMESTAMP(timezone=True), nullable=True)
     last_error = Column(Text, nullable=True)

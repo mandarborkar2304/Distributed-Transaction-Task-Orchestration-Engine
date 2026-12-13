@@ -5,13 +5,12 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -51,11 +50,16 @@ func main() {
 
 	mux := http.NewServeMux()
 
-	// Ingestion endpoint.
+	// Ingestion & lookup endpoints.
 	mux.HandleFunc("POST /v1/jobs", idempotency.NewHandler(pool, rc, logger))
+	mux.HandleFunc("GET /v1/jobs/{id}", idempotency.NewGetJobHandler(pool, logger))
 
-	// Prometheus metrics.
-	mux.Handle("GET /metrics", promhttp.Handler())
+	// Prometheus metrics (with CORS for live browser telemetry).
+	metricsHandler := promhttp.Handler()
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		metricsHandler.ServeHTTP(w, r)
+	})
 
 	// Health probe (used by Docker / k8s readiness probes).
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -136,16 +140,9 @@ func envOr(key, fallback string) string {
 }
 
 func maskPassword(dsn string) string {
-	// Very lightweight masking — just for log safety.
-	return fmt.Sprintf("%s...", dsn[:min(20, len(dsn))])
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return "<invalid-dsn>"
 	}
-	return b
+	return u.Redacted()
 }
-
-// ensure strconv is used (linter)
-var _ = strconv.Itoa

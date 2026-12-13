@@ -36,6 +36,7 @@ type JobTask struct {
 	Payload     []byte     `json:"payload"` // raw JSONB bytes
 	RetryCount  int        `json:"retry_count"`
 	MaxRetries  int        `json:"max_retries"`
+	NextRunAt   *time.Time `json:"next_run_at"`
 	LockedBy    *string    `json:"locked_by"`
 	HeartbeatAt *time.Time `json:"heartbeat_at"`
 	LastError   *string    `json:"last_error"`

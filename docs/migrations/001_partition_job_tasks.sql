@@ -39,6 +39,7 @@ CREATE TABLE job_tasks (
     payload       JSONB       NOT NULL DEFAULT '{}',
     retry_count   INTEGER     NOT NULL DEFAULT 0,
     max_retries   INTEGER     NOT NULL DEFAULT 3,
+    next_run_at   TIMESTAMPTZ,
     locked_by     VARCHAR(64),
     heartbeat_at  TIMESTAMPTZ,
     last_error    TEXT,

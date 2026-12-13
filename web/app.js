@@ -618,9 +618,14 @@ btnBurstStress.addEventListener('click', () => {
 // ── Live Telemetry Poller ─────────────────────────────────────────────────
 const btnModeSim = document.getElementById('btnModeSim');
 const btnModeLive = document.getElementById('btnModeLive');
+let livePollTimer = null;
 
 btnModeSim.addEventListener('click', () => {
   state.isLive = false;
+  if (livePollTimer) {
+    clearTimeout(livePollTimer);
+    livePollTimer = null;
+  }
   btnModeSim.classList.add('active');
   btnModeLive.classList.remove('active');
   addLog('outbox', 'MODE', 'Switched to Interactive Simulation & Chaos Mode');
@@ -628,6 +633,10 @@ btnModeSim.addEventListener('click', () => {
 
 btnModeLive.addEventListener('click', () => {
   state.isLive = true;
+  if (livePollTimer) {
+    clearTimeout(livePollTimer);
+    livePollTimer = null;
+  }
   btnModeLive.classList.add('active');
   btnModeSim.classList.remove('active');
   addLog('outbox', 'MODE', 'Switched to Live Engine Telemetry (Polling :8080/metrics)');
@@ -640,13 +649,14 @@ async function pollLiveMetrics() {
     const resp = await fetch('http://localhost:8080/metrics');
     if (resp.ok) {
       const text = await resp.text();
-      const reqMatch = text.match(/gateway_requests_total\{.*?\} (\d+)/);
-      const hitMatch = text.match(/gateway_idempotency_hits_total (\d+)/);
-      if (reqMatch) {
-        kpiRps.textContent = reqMatch[1];
+      const reqMatches = [...text.matchAll(/^gateway_requests_total\{[^}]*\}\s+([0-9.eE+-]+)/gm)];
+      const hitMatch = text.match(/^gateway_idempotency_hits_total\s+([0-9.eE+-]+)/m);
+      if (reqMatches.length > 0) {
+        const totalReqs = reqMatches.reduce((sum, m) => sum + Number(m[1]), 0);
+        kpiRps.textContent = Math.round(totalReqs).toLocaleString();
       }
       if (hitMatch) {
-        kpiHitRate.textContent = `${hitMatch[1]} hits`;
+        kpiHitRate.textContent = `${Math.round(Number(hitMatch[1])).toLocaleString()} hits`;
       }
       document.getElementById('clusterStatusBadge').className = 'cluster-status';
       document.getElementById('clusterStatusText').textContent = 'LIVE: CONNECTED (:8080)';
@@ -655,7 +665,9 @@ async function pollLiveMetrics() {
     document.getElementById('clusterStatusBadge').className = 'cluster-status amber';
     document.getElementById('clusterStatusText').textContent = 'POLL RETRY: GATEWAY OFFLINE';
   }
-  setTimeout(pollLiveMetrics, 2000);
+  if (state.isLive) {
+    livePollTimer = setTimeout(pollLiveMetrics, 2000);
+  }
 }
 
 // Initial system log entries

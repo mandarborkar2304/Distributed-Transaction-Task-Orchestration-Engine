@@ -5,15 +5,20 @@ package idempotency
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mandarborkar2304/orchestrator/gateway/internal/cache"
 	"github.com/mandarborkar2304/orchestrator/gateway/internal/db"
 	"github.com/mandarborkar2304/orchestrator/gateway/internal/metrics"
 	"github.com/mandarborkar2304/orchestrator/gateway/internal/model"
 )
+
+const maxRequestBodyBytes = 1 << 20 // 1 MiB
 
 // NewHandler creates an http.HandlerFunc for POST /v1/jobs with two-tier idempotency.
 func NewHandler(pool *db.Pool, rc *cache.Client, logger *slog.Logger) http.HandlerFunc {
@@ -48,12 +53,29 @@ func NewHandler(pool *db.Pool, rc *cache.Client, logger *slog.Logger) http.Handl
 			logger.Warn("redis fast-path error", "key", idempKey, "err", err)
 		}
 
-		// ── Parse request body ───────────────────────────────────────────────────
+		// ── Parse & validate request body ────────────────────────────────────────
+		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 		var req model.JobCreateRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"detail": "request body exceeds 1 MiB limit"})
+				metrics.RequestsTotal.WithLabelValues("POST", "413").Inc()
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "invalid JSON body"})
 			metrics.RequestsTotal.WithLabelValues("POST", "400").Inc()
 			return
+		}
+		req.JobType = strings.TrimSpace(req.JobType)
+		req.HandlerName = strings.TrimSpace(req.HandlerName)
+		if req.JobType == "" || req.HandlerName == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "job_type and handler_name are required"})
+			metrics.RequestsTotal.WithLabelValues("POST", "400").Inc()
+			return
+		}
+		if req.Payload == nil {
+			req.Payload = map[string]any{}
 		}
 
 		// ── Tier 2: Transactional outbox (PostgreSQL) ────────────────────────────
@@ -62,7 +84,7 @@ func NewHandler(pool *db.Pool, rc *cache.Client, logger *slog.Logger) http.Handl
 			if logger != nil {
 				logger.Error("UpsertJob failed", "key", idempKey, "err", err)
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": "internal server error"})
 			metrics.RequestsTotal.WithLabelValues("POST", "500").Inc()
 			metrics.DBOperationsTotal.WithLabelValues("upsert_job", "error").Inc()
 			return
@@ -89,6 +111,45 @@ func NewHandler(pool *db.Pool, rc *cache.Client, logger *slog.Logger) http.Handl
 		metrics.RequestsTotal.WithLabelValues("POST", "202").Inc()
 		metrics.LatencySeconds.WithLabelValues("create_job").Observe(time.Since(start).Seconds())
 		writeJSON(w, http.StatusAccepted, resp)
+	}
+}
+
+// NewGetJobHandler creates an http.HandlerFunc for GET /v1/jobs/{id}.
+func NewGetJobHandler(pool *db.Pool, logger *slog.Logger) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		jobID, err := uuid.Parse(r.PathValue("id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "Invalid job ID format"})
+			metrics.RequestsTotal.WithLabelValues("GET", "400").Inc()
+			return
+		}
+
+		reqCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+
+		job, found, err := pool.GetJobByID(reqCtx, jobID)
+		if err != nil {
+			if logger != nil {
+				logger.Error("GetJobByID failed", "job_id", jobID.String(), "err", err)
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": "internal server error"})
+			metrics.RequestsTotal.WithLabelValues("GET", "500").Inc()
+			return
+		}
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]string{"detail": "Job not found"})
+			metrics.RequestsTotal.WithLabelValues("GET", "404").Inc()
+			return
+		}
+
+		metrics.RequestsTotal.WithLabelValues("GET", "200").Inc()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":              job.ID.String(),
+			"idempotency_key": job.IdempotencyKey,
+			"job_type":        job.JobType,
+			"status":          job.Status,
+			"created_at":      job.CreatedAt.UTC().Format(time.RFC3339Nano),
+		})
 	}
 }
 

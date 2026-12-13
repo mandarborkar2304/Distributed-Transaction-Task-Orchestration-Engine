@@ -3,8 +3,8 @@ import logging
 import random
 import time
 import uuid
-from datetime import datetime, timezone
-from sqlalchemy import select, update
+from datetime import datetime, timezone, timedelta
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import selectinload
 
 from src.database import AsyncSessionLocal
@@ -74,12 +74,14 @@ class Worker:
         
     async def run_once(self):
         async with AsyncSessionLocal() as session:
-            # Poll and claim only tasks matching Python-registered handlers
+            now = datetime.now(timezone.utc)
+            # Poll and claim only ready tasks matching Python-registered handlers
             stmt = (
                 select(JobTask)
                 .where(
                     JobTask.status == TaskStatus.PENDING,
                     JobTask.handler_name.in_(list(HANDLERS.keys())),
+                    or_(JobTask.next_run_at.is_(None), JobTask.next_run_at <= now),
                 )
                 .order_by(JobTask.created_at.asc())
                 .limit(self.batch_size)
@@ -127,8 +129,6 @@ class Worker:
                     return
                 handler_name = task.handler_name
                 payload = task.payload
-                retry_count = task.retry_count
-                max_retries = task.max_retries
 
             handler = HANDLERS.get(handler_name)
             success = False
@@ -143,15 +143,15 @@ class Worker:
                     success = True
                 except Exception as e:
                     error_msg = str(e)
+                    try:
+                        await handler.rollback(task, payload)
+                    except Exception as rb_err:
+                        logger.warning("Handler rollback failed for task %s: %s", task_id, rb_err)
             else:
                 error_msg = f"Unknown handler: {handler_name}"
 
             duration = time.time() - start_time
             execution_duration.labels(handler=handler_name).observe(duration)
-
-            if not success and retry_count + 1 < max_retries:
-                backoff = self.get_backoff(retry_count)
-                await asyncio.sleep(backoff)
 
             async with AsyncSessionLocal() as session:
                 result = await session.execute(
@@ -173,6 +173,7 @@ class Worker:
                     task.status = TaskStatus.COMPLETED
                     task.locked_by = None
                     task.heartbeat_at = None
+                    task.next_run_at = None
 
                     if task.job:
                         task.job.status = TaskStatus.COMPLETED
@@ -183,6 +184,7 @@ class Worker:
                     task.last_error = error_msg
                     task.locked_by = None
                     task.heartbeat_at = None
+                    task.next_run_at = None
 
                     if task.job:
                         task.job.status = TaskStatus.FAILED
@@ -190,9 +192,11 @@ class Worker:
                     tasks_total.labels(status="DEAD_LETTER", handler=handler_name).inc()
                 else:
                     tasks_total.labels(status="FAILED", handler=handler_name).inc()
+                    backoff = self.get_backoff(task.retry_count)
                     task.last_error = error_msg
                     task.status = TaskStatus.PENDING
                     task.retry_count += 1
+                    task.next_run_at = datetime.now(timezone.utc) + timedelta(seconds=backoff)
                     task.locked_by = None
                     task.heartbeat_at = None
 

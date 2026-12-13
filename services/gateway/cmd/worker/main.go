@@ -184,11 +184,11 @@ func processTask(
 		}
 	} else {
 		errMsg := execErr.Error()
+		var nextRunAt time.Time
 		if task.RetryCount+1 < task.MaxRetries {
-			backoff := exponentialBackoff(task.RetryCount)
-			time.Sleep(backoff)
+			nextRunAt = time.Now().UTC().Add(exponentialBackoff(task.RetryCount))
 		}
-		updated, err := pool.FailTask(writeCtx, task.ID, task.JobID, workerID, errMsg, task.RetryCount, task.MaxRetries)
+		updated, err := pool.FailTask(writeCtx, task.ID, task.JobID, workerID, errMsg, task.RetryCount, task.MaxRetries, nextRunAt)
 		if err != nil {
 			logger.Error("FailTask DB write failed", "task_id", taskIDStr, "err", err)
 			return
@@ -202,7 +202,7 @@ func processTask(
 			logger.Warn("task dead-lettered", "task_id", taskIDStr, "retries", task.RetryCount)
 		} else {
 			metrics.WorkerTasksCompleted.WithLabelValues("failed").Inc()
-			logger.Warn("task failed, will retry", "task_id", taskIDStr, "retry", task.RetryCount+1)
+			logger.Warn("task failed, scheduled retry", "task_id", taskIDStr, "retry", task.RetryCount+1, "next_run_at", nextRunAt)
 		}
 	}
 }

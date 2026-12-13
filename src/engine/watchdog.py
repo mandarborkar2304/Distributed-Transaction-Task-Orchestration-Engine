@@ -56,6 +56,7 @@ class Watchdog:
                 else:
                     task.status = TaskStatus.PENDING
                     task.retry_count += 1
+                    task.next_run_at = None
                 
                 task.locked_by = None
                 task.heartbeat_at = None

@@ -76,6 +76,11 @@ func (c *Client) SetIdempotencyKey(ctx context.Context, key, value string) error
 	return c.rdb.Set(ctx, idempKeyName(key), value, idempotencyTTL).Err()
 }
 
+// DeleteIdempotencyKey removes a cached idempotency entry.
+func (c *Client) DeleteIdempotencyKey(ctx context.Context, key string) error {
+	return c.rdb.Del(ctx, idempKeyName(key)).Err()
+}
+
 // AcquireLock attempts to acquire a distributed lock using SET NX EX.
 // Returns true if the lock was successfully acquired.
 func (c *Client) AcquireLock(ctx context.Context, taskID, ownerID string) (bool, error) {

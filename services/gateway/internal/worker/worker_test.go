@@ -448,7 +448,7 @@ func TestFailTaskDeadLetterMarksParentJobFailed(t *testing.T) {
 	}
 
 	// Wrong worker cannot fail/DLQ the task.
-	updated, err := pool.FailTask(ctx, taskID, jobID, "wrong-worker", "boom", 2, 3)
+	updated, err := pool.FailTask(ctx, taskID, jobID, "wrong-worker", "boom", 2, 3, time.Time{})
 	if err != nil {
 		t.Fatalf("FailTask wrong worker error: %v", err)
 	}
@@ -457,7 +457,7 @@ func TestFailTaskDeadLetterMarksParentJobFailed(t *testing.T) {
 	}
 
 	// Owning worker exhausts retries -> DEAD_LETTER + parent job FAILED.
-	updated, err = pool.FailTask(ctx, taskID, jobID, "go-worker-dlq", "boom", 2, 3)
+	updated, err = pool.FailTask(ctx, taskID, jobID, "go-worker-dlq", "boom", 2, 3, time.Time{})
 	if err != nil || !updated {
 		t.Fatalf("expected FailTask for owner to succeed, updated=%v err=%v", updated, err)
 	}
@@ -474,6 +474,72 @@ func TestFailTaskDeadLetterMarksParentJobFailed(t *testing.T) {
 	}
 	if jobStatus != "FAILED" {
 		t.Fatalf("expected parent job status FAILED, got %s", jobStatus)
+	}
+}
+
+// TestFailTaskNonBlockingBackoffSchedule verifies that FailTask schedules next_run_at
+// without blocking the worker, and ClaimPendingTasks skips future-scheduled tasks until ready.
+func TestFailTaskNonBlockingBackoffSchedule(t *testing.T) {
+	ctx := context.Background()
+
+	pool, err := db.New(ctx, getTestDSN())
+	if err != nil {
+		t.Fatalf("connect DB failed: %v", err)
+	}
+	defer pool.Close()
+
+	_ = pool.Exec(ctx, `DELETE FROM jobs WHERE status = 'PENDING'`)
+
+	jobID := uuid.New()
+	taskID := uuid.New()
+
+	if err := pool.Exec(ctx,
+		`INSERT INTO jobs (id, idempotency_key, job_type, status, created_at)
+		 VALUES ($1, $2, 'test_backoff', 'PENDING', now())`,
+		jobID, fmt.Sprintf("backoff-test-%s", jobID)); err != nil {
+		t.Fatalf("insert job failed: %v", err)
+	}
+	defer func() {
+		_ = pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1`, jobID)
+	}()
+
+	if err := pool.Exec(ctx,
+		`INSERT INTO job_tasks (id, job_id, handler_name, status, payload, retry_count, max_retries, created_at, updated_at)
+		 VALUES ($1, $2, 'compute_handler', 'PENDING', '{}', 0, 3, now(), now())`,
+		taskID, jobID); err != nil {
+		t.Fatalf("insert task failed: %v", err)
+	}
+
+	claimed, err := pool.ClaimPendingTasks(ctx, "go-worker-backoff", 5, "compute_handler")
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("expected 1 claimed task, got %d, err=%v", len(claimed), err)
+	}
+
+	futureRun := time.Now().UTC().Add(1 * time.Hour)
+	updated, err := pool.FailTask(ctx, taskID, jobID, "go-worker-backoff", "transient", 0, 3, futureRun)
+	if err != nil || !updated {
+		t.Fatalf("FailTask failed: updated=%v err=%v", updated, err)
+	}
+
+	// Must NOT be claimed while next_run_at is in the future.
+	claimedNow, err := pool.ClaimPendingTasks(ctx, "go-worker-backoff-2", 5, "compute_handler")
+	if err != nil {
+		t.Fatalf("ClaimPendingTasks error: %v", err)
+	}
+	if len(claimedNow) != 0 {
+		t.Fatalf("expected 0 claimed tasks while next_run_at is in future, got %d", len(claimedNow))
+	}
+
+	// Fast-forward next_run_at to past and verify re-claim.
+	if err := pool.Exec(ctx, `UPDATE job_tasks SET next_run_at = now() - interval '1 second' WHERE id = $1`, taskID); err != nil {
+		t.Fatalf("fast-forward next_run_at failed: %v", err)
+	}
+	reclaimed, err := pool.ClaimPendingTasks(ctx, "go-worker-backoff-2", 5, "compute_handler")
+	if err != nil || len(reclaimed) != 1 {
+		t.Fatalf("expected 1 reclaimed task after next_run_at elapsed, got %d, err=%v", len(reclaimed), err)
+	}
+	if reclaimed[0].RetryCount != 1 {
+		t.Fatalf("expected retry_count=1, got %d", reclaimed[0].RetryCount)
 	}
 }
 

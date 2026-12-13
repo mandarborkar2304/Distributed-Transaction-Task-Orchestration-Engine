@@ -170,7 +170,22 @@ func (p *Pool) fetchJobByKey(ctx context.Context, key string) (model.Job, error)
 	return model.Job{}, fmt.Errorf("fetchJobByKey: %w", lastErr)
 }
 
-// ClaimPendingTasks claims up to batchSize PENDING tasks using SELECT FOR UPDATE SKIP LOCKED.
+// GetJobByID retrieves a single job record by UUID.
+func (p *Pool) GetJobByID(ctx context.Context, id uuid.UUID) (model.Job, bool, error) {
+	var job model.Job
+	row := p.pool.QueryRow(ctx,
+		`SELECT id, idempotency_key, job_type, status, created_at FROM jobs WHERE id = $1`, id)
+	err := row.Scan(&job.ID, &job.IdempotencyKey, &job.JobType, &job.Status, &job.CreatedAt)
+	if err == pgx.ErrNoRows {
+		return model.Job{}, false, nil
+	}
+	if err != nil {
+		return model.Job{}, false, fmt.Errorf("get job by id: %w", err)
+	}
+	return job, true, nil
+}
+
+// ClaimPendingTasks claims up to batchSize ready PENDING tasks using SELECT FOR UPDATE SKIP LOCKED.
 // If handlers are provided, only tasks matching one of those handler_name values are claimed.
 // All claimed tasks are atomically flipped to RUNNING within the same transaction.
 func (p *Pool) ClaimPendingTasks(ctx context.Context, workerID string, batchSize int, handlers ...string) ([]model.JobTask, error) {
@@ -186,18 +201,21 @@ func (p *Pool) ClaimPendingTasks(ctx context.Context, workerID string, batchSize
 	if len(handlers) > 0 {
 		rows, err = tx.Query(ctx, `
 			SELECT id, job_id, handler_name, status, payload, retry_count, max_retries,
-			       locked_by, heartbeat_at, last_error, created_at, updated_at
+			       next_run_at, locked_by, heartbeat_at, last_error, created_at, updated_at
 			FROM job_tasks
-			WHERE status = 'PENDING' AND handler_name = ANY($2)
+			WHERE status = 'PENDING'
+			  AND handler_name = ANY($2)
+			  AND (next_run_at IS NULL OR next_run_at <= now())
 			ORDER BY created_at ASC
 			LIMIT $1
 			FOR UPDATE SKIP LOCKED`, batchSize, handlers)
 	} else {
 		rows, err = tx.Query(ctx, `
 			SELECT id, job_id, handler_name, status, payload, retry_count, max_retries,
-			       locked_by, heartbeat_at, last_error, created_at, updated_at
+			       next_run_at, locked_by, heartbeat_at, last_error, created_at, updated_at
 			FROM job_tasks
 			WHERE status = 'PENDING'
+			  AND (next_run_at IS NULL OR next_run_at <= now())
 			ORDER BY created_at ASC
 			LIMIT $1
 			FOR UPDATE SKIP LOCKED`, batchSize)
@@ -210,7 +228,7 @@ func (p *Pool) ClaimPendingTasks(ctx context.Context, workerID string, batchSize
 		var t model.JobTask
 		return t, row.Scan(
 			&t.ID, &t.JobID, &t.HandlerName, &t.Status, &t.Payload,
-			&t.RetryCount, &t.MaxRetries, &t.LockedBy, &t.HeartbeatAt,
+			&t.RetryCount, &t.MaxRetries, &t.NextRunAt, &t.LockedBy, &t.HeartbeatAt,
 			&t.LastError, &t.CreatedAt, &t.UpdatedAt,
 		)
 	})
@@ -261,7 +279,7 @@ func (p *Pool) CompleteTask(ctx context.Context, taskID, jobID uuid.UUID, worker
 
 	tag, err := tx.Exec(ctx,
 		`UPDATE job_tasks
-		 SET status='COMPLETED', locked_by=NULL, heartbeat_at=NULL, updated_at=now()
+		 SET status='COMPLETED', locked_by=NULL, heartbeat_at=NULL, next_run_at=NULL, updated_at=now()
 		 WHERE id=$1 AND status='RUNNING' AND locked_by=$2`,
 		taskID, workerID)
 	if err != nil {
@@ -280,9 +298,10 @@ func (p *Pool) CompleteTask(ctx context.Context, taskID, jobID uuid.UUID, worker
 	return true, nil
 }
 
-// FailTask increments retry_count or moves to DEAD_LETTER (and marks parent job FAILED), fenced on workerID.
+// FailTask increments retry_count and schedules next_run_at, or moves to DEAD_LETTER
+// (and marks parent job FAILED), fenced on workerID.
 // Returns (false, nil) if the task is no longer owned by workerID.
-func (p *Pool) FailTask(ctx context.Context, taskID, jobID uuid.UUID, workerID, errMsg string, retryCount, maxRetries int) (bool, error) {
+func (p *Pool) FailTask(ctx context.Context, taskID, jobID uuid.UUID, workerID, errMsg string, retryCount, maxRetries int, nextRunAt time.Time) (bool, error) {
 	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return false, err
@@ -293,7 +312,7 @@ func (p *Pool) FailTask(ctx context.Context, taskID, jobID uuid.UUID, workerID, 
 	if retryCount+1 >= maxRetries {
 		tag, execErr := tx.Exec(ctx,
 			`UPDATE job_tasks
-			 SET status='DEAD_LETTER', last_error=$1, locked_by=NULL, heartbeat_at=NULL, updated_at=now()
+			 SET status='DEAD_LETTER', last_error=$1, locked_by=NULL, heartbeat_at=NULL, next_run_at=NULL, updated_at=now()
 			 WHERE id=$2 AND status='RUNNING' AND locked_by=$3`,
 			errMsg, taskID, workerID)
 		if execErr != nil {
@@ -309,9 +328,9 @@ func (p *Pool) FailTask(ctx context.Context, taskID, jobID uuid.UUID, workerID, 
 	} else {
 		tag, execErr := tx.Exec(ctx,
 			`UPDATE job_tasks
-			 SET status='PENDING', retry_count=retry_count+1, last_error=$1, locked_by=NULL, heartbeat_at=NULL, updated_at=now()
-			 WHERE id=$2 AND status='RUNNING' AND locked_by=$3`,
-			errMsg, taskID, workerID)
+			 SET status='PENDING', retry_count=retry_count+1, last_error=$1, next_run_at=$2, locked_by=NULL, heartbeat_at=NULL, updated_at=now()
+			 WHERE id=$3 AND status='RUNNING' AND locked_by=$4`,
+			errMsg, nextRunAt, taskID, workerID)
 		if execErr != nil {
 			return false, execErr
 		}

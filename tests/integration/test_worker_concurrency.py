@@ -1,10 +1,11 @@
 import asyncio
+from datetime import datetime, timezone, timedelta
 import pytest
 import uuid
 from sqlalchemy import select, func
 from src.database import AsyncSessionLocal
 from src.models import Job, JobTask, TaskStatus
-from src.engine.worker import Worker
+from src.engine.worker import Worker, HANDLERS
 
 
 @pytest.mark.asyncio
@@ -47,32 +48,79 @@ async def test_worker_failure_backoff(db_setup):
         job = Job(idempotency_key=f"worker_fail_{uuid.uuid4()}", job_type="payment")
         session.add(job)
         await session.flush()
-        
-        task = JobTask(job_id=job.id, handler_name="payment_handler", payload={"fail": True})
+
+        task = JobTask(
+            job_id=job.id,
+            handler_name="payment_handler",
+            payload={"fail": True, "latency": 0},
+        )
         session.add(task)
         await session.commit()
         task_id = task.id
 
     w = Worker(batch_size=1)
-    
-    # 1st attempt -> Fails, sleeps, set to PENDING
+
+    # 1st attempt -> Fails, schedules non-blocking next_run_at, sets PENDING
     await w.run_once()
-    
+
     async with AsyncSessionLocal() as session:
         t = await session.get(JobTask, task_id)
         assert t.retry_count == 1
         assert t.status == TaskStatus.PENDING
+        assert t.next_run_at is not None
+        assert t.next_run_at > datetime.now(timezone.utc) - timedelta(seconds=1)
 
-    # 2nd attempt -> Fails
+    # Immediate poll skips task while next_run_at is in the future
+    assert await w.run_once() == 0
+
+    # Fast-forward next_run_at for 2nd attempt -> Fails
+    async with AsyncSessionLocal() as session:
+        t = await session.get(JobTask, task_id)
+        t.next_run_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await session.commit()
     await w.run_once()
-    
-    # 3rd attempt -> Fails, max retries reached, set to DEAD_LETTER
+
+    # Fast-forward next_run_at for 3rd attempt -> max retries reached, DEAD_LETTER
+    async with AsyncSessionLocal() as session:
+        t = await session.get(JobTask, task_id)
+        t.next_run_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await session.commit()
     await w.run_once()
-    
+
     async with AsyncSessionLocal() as session:
         t = await session.get(JobTask, task_id)
         assert t.status == TaskStatus.DEAD_LETTER
         assert t.retry_count == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_invokes_handler_rollback_on_failure(db_setup, monkeypatch):
+    rollback_calls = []
+    payment_handler = HANDLERS["payment_handler"]
+    orig_rollback = payment_handler.rollback
+
+    async def spy_rollback(task, payload):
+        rollback_calls.append(task.id)
+        await orig_rollback(task, payload)
+
+    monkeypatch.setattr(payment_handler, "rollback", spy_rollback)
+
+    async with AsyncSessionLocal() as session:
+        job = Job(idempotency_key=f"rollback_{uuid.uuid4()}", job_type="payment")
+        session.add(job)
+        await session.flush()
+
+        task = JobTask(
+            job_id=job.id,
+            handler_name="payment_handler",
+            payload={"fail": True, "latency": 0},
+        )
+        session.add(task)
+        await session.commit()
+        task_id = task.id
+
+    await Worker(batch_size=1).run_once()
+    assert rollback_calls == [task_id]
 
 
 @pytest.mark.asyncio
