@@ -1,15 +1,16 @@
 # ── Stage 1: Build ─────────────────────────────────────────────────────────────
-FROM golang:1.22-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 RUN apk add --no-cache git ca-certificates
 
 WORKDIR /src
 
 # Copy module files first so layer is cached when only source changes.
-COPY go.mod go.sum ./
+COPY services/gateway/go.mod services/gateway/go.sum ./
 RUN go mod download
 
-COPY . .
+COPY services/gateway/ .
+COPY web/ /web/
 
 # Build both binaries as static executables (CGO disabled for Alpine scratch).
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
@@ -23,6 +24,7 @@ FROM scratch AS gateway
 
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /bin/gateway /gateway
+COPY --from=builder /web /web
 
 EXPOSE 8080
 

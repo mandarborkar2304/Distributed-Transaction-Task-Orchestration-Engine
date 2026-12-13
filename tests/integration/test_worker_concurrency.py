@@ -211,3 +211,14 @@ async def test_worker_start_survives_transient_error(monkeypatch):
 
     await w.start()
     assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_runner_starts_and_stops_cleanly(db_setup):
+    from src.engine.runner import run_engine
+
+    stop_event = asyncio.Event()
+    runner_task = asyncio.create_task(run_engine(stop_event))
+    await asyncio.sleep(0.05)
+    stop_event.set()
+    await asyncio.wait_for(runner_task, timeout=2.0)

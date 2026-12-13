@@ -73,6 +73,27 @@ async def test_api_validation_get_job_and_demo_assets(db_setup):
         )
         assert resp.status_code == 422
 
+        # Oversized Idempotency-Key (>128) -> 400; oversized job_type (>64) -> 422
+        assert (
+            await client.post(
+                "/v1/jobs",
+                json={"job_type": "payment", "handler_name": "payment_handler", "payload": {}},
+                headers={"Idempotency-Key": "k" * 129},
+            )
+        ).status_code == 400
+        assert (
+            await client.post(
+                "/v1/jobs",
+                json={"job_type": "t" * 65, "handler_name": "payment_handler", "payload": {}},
+                headers={"Idempotency-Key": f"len_{uuid.uuid4()}"},
+            )
+        ).status_code == 422
+
+        # Health endpoint
+        health_resp = await client.get("/health")
+        assert health_resp.status_code == 200
+        assert health_resp.json() == {"status": "healthy"}
+
         # Valid create -> 202, then GET /v1/jobs/{job_id} -> 200
         create_resp = await client.post(
             "/v1/jobs",

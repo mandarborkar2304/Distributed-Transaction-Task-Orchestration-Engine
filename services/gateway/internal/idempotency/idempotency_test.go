@@ -290,6 +290,34 @@ func TestCreateJobValidationAndGetJob(t *testing.T) {
 		t.Fatalf("expected 413 for oversized body, got %d", resp.StatusCode)
 	}
 
+	// 1d. Oversized Idempotency-Key (> 128 chars) or job_type (> 64 chars) -> 400
+	longKey := string(bytes.Repeat([]byte("k"), 129))
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/jobs", bytes.NewReader([]byte(`{"job_type":"compute","handler_name":"compute_handler"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", longKey)
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("POST oversized key failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >128 Idempotency-Key, got %d", resp.StatusCode)
+	}
+
+	longJobTypeBody := append([]byte(`{"job_type":"`), bytes.Repeat([]byte("j"), 65)...)
+	longJobTypeBody = append(longJobTypeBody, []byte(`","handler_name":"compute_handler"}`)...)
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/jobs", bytes.NewReader(longJobTypeBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "long-jobtype-"+uuid.NewString())
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("POST oversized job_type failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >64 job_type, got %d", resp.StatusCode)
+	}
+
 	// 2. Valid POST -> 202, then GET /v1/jobs/{id} -> 200
 	key := "get-job-test-" + uuid.NewString()
 	defer func() { _ = rc.DeleteIdempotencyKey(ctx, key) }()

@@ -118,6 +118,7 @@ func main() {
 func serveWebAsset(w http.ResponseWriter, filename, contentType string) {
 	baseDirs := []string{
 		"web",
+		"/web",
 		"../../web",
 		"../web",
 		"/workspaces/Distributed-Transaction-Task-Orchestration-Engine/web",

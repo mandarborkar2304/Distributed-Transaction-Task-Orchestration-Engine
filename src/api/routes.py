@@ -25,10 +25,12 @@ class JobCreateRequest(BaseModel):
 
     @field_validator("job_type", "handler_name")
     @classmethod
-    def _non_empty(cls, v: str) -> str:
+    def _non_empty_and_bounded(cls, v: str) -> str:
         cleaned = v.strip()
         if not cleaned:
             raise ValueError("must not be empty")
+        if len(cleaned) > 64:
+            raise ValueError("must be at most 64 characters")
         return cleaned
 
 
@@ -47,6 +49,8 @@ async def create_job(
     if not idempotency_key or not idempotency_key.strip():
         raise HTTPException(status_code=400, detail="Idempotency-Key header is missing")
     idempotency_key = idempotency_key.strip()
+    if len(idempotency_key) > 128:
+        raise HTTPException(status_code=400, detail="Idempotency-Key exceeds 128 characters")
 
     redis_key = f"idemp:{idempotency_key}"
     

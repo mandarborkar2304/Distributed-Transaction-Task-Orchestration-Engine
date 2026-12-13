@@ -12,6 +12,12 @@ app.mount("/metrics", metrics_app)
 
 app.include_router(jobs_router)
 
+
+@app.get("/health")
+async def health_check():
+    return {"status": "healthy"}
+
+
 _WEB_CANDIDATE_DIRS = [
     "web",
     "../web",

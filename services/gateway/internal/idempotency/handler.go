@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/mandarborkar2304/orchestrator/gateway/internal/cache"
@@ -18,7 +19,12 @@ import (
 	"github.com/mandarborkar2304/orchestrator/gateway/internal/model"
 )
 
-const maxRequestBodyBytes = 1 << 20 // 1 MiB
+const (
+	maxRequestBodyBytes = 1 << 20 // 1 MiB
+	maxIdempKeyLen      = 128
+	maxJobTypeLen       = 64
+	maxHandlerNameLen   = 64
+)
 
 // NewHandler creates an http.HandlerFunc for POST /v1/jobs with two-tier idempotency.
 func NewHandler(pool *db.Pool, rc *cache.Client, logger *slog.Logger) http.HandlerFunc {
@@ -34,6 +40,11 @@ func NewHandler(pool *db.Pool, rc *cache.Client, logger *slog.Logger) http.Handl
 		idempKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 		if idempKey == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "Idempotency-Key header is missing"})
+			metrics.RequestsTotal.WithLabelValues("POST", "400").Inc()
+			return
+		}
+		if utf8.RuneCountInString(idempKey) > maxIdempKeyLen {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "Idempotency-Key exceeds 128 characters"})
 			metrics.RequestsTotal.WithLabelValues("POST", "400").Inc()
 			return
 		}
@@ -71,6 +82,11 @@ func NewHandler(pool *db.Pool, rc *cache.Client, logger *slog.Logger) http.Handl
 		req.HandlerName = strings.TrimSpace(req.HandlerName)
 		if req.JobType == "" || req.HandlerName == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "job_type and handler_name are required"})
+			metrics.RequestsTotal.WithLabelValues("POST", "400").Inc()
+			return
+		}
+		if utf8.RuneCountInString(req.JobType) > maxJobTypeLen || utf8.RuneCountInString(req.HandlerName) > maxHandlerNameLen {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "job_type and handler_name must be at most 64 characters"})
 			metrics.RequestsTotal.WithLabelValues("POST", "400").Inc()
 			return
 		}

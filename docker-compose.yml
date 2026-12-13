@@ -43,8 +43,8 @@ services:
   # ── Go Gateway (high-throughput ingestion) ──────────────────────────────────
   gateway:
     build:
-      context: ./services/gateway
-      dockerfile: Dockerfile.gateway
+      context: .
+      dockerfile: services/gateway/Dockerfile.gateway
       target: gateway
     image: orchestrator-gateway:latest
     environment:
@@ -68,8 +68,8 @@ services:
   # ── Go Worker (SKIP LOCKED task consumer) ──────────────────────────────────
   go-worker:
     build:
-      context: ./services/gateway
-      dockerfile: Dockerfile.gateway
+      context: .
+      dockerfile: services/gateway/Dockerfile.gateway
       target: worker
     image: orchestrator-worker:latest
     environment:
@@ -94,6 +94,22 @@ services:
       REDIS_URL: "redis://redis:6379/0"
     ports:
       - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── Python Worker & Watchdog (specialised handlers + orphan reaper) ─────────
+  python-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.python
+    command: ["python", "-m", "src.engine.runner"]
+    environment:
+      DATABASE_URL: "postgresql+asyncpg://postgres:postgres@postgres:5432/orchestrator"
+      REDIS_URL: "redis://redis:6379/0"
     depends_on:
       postgres:
         condition: service_healthy

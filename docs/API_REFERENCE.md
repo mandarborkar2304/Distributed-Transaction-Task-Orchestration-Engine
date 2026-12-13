@@ -104,9 +104,10 @@ Returned when the `Idempotency-Key` has already been processed within the 24-hou
 
 | Status Code | Reason | Response Body |
 |---|---|---|
-| `400 Bad Request` | `Idempotency-Key` header is missing | `{"error": "Idempotency-Key header is required"}` |
-| `400 Bad Request` | Payload is not valid JSON or exceeds size limit | `{"error": "invalid character in numeric literal"}` |
-| `500 Internal Server Error` | Unhandled database or pool timeout error | `{"error": "database connection timeout"}` |
+| `400 Bad Request` | `Idempotency-Key` header is missing, empty, or exceeds 128 characters | `{"detail": "Idempotency-Key header is missing"}` |
+| `400 Bad Request` / `422` | Payload is invalid JSON or `job_type` / `handler_name` missing/exceeds 64 chars | `{"detail": "job_type and handler_name are required"}` |
+| `413 Payload Too Large` | Go Gateway request body exceeds 1 MiB limit | `{"detail": "request body exceeds 1 MiB limit"}` |
+| `500 Internal Server Error` | Unhandled database or pool timeout error | `{"detail": "internal server error"}` |
 
 ---
 
@@ -115,7 +116,9 @@ Returned when the `Idempotency-Key` has already been processed within the 24-hou
 Retrieves the current execution status and metadata of an existing job by its UUID.
 
 - **Method**: `GET`
-- **Endpoint**: `http://localhost:8000/v1/jobs/{job_id}` (Served by Python API)
+- **Endpoints**:
+  - `http://localhost:8080/v1/jobs/{job_id}` (Go Gateway)
+  - `http://localhost:8000/v1/jobs/{job_id}` (Python Compatibility API)
 - **Parameters**:
   | Parameter | Location | Type | Description |
   |---|---|---|---|
