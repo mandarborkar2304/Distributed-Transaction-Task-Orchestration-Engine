@@ -371,9 +371,16 @@ function addLog(type, tag, msg) {
   }
 }
 
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 function formatLogMsg(msg) {
   // Syntax highlight UUIDs, keys, and metrics in log stream
-  return msg
+  return escapeHtml(msg)
     .replace(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi, '<span class="log-uuid">$1</span>')
     .replace(/\b([a-f0-9]{8})\b/g, '<span class="log-uuid">$1</span>')
     .replace(/\b(user_\d+)\b/g, '<span class="log-uuid">$1</span>')
@@ -389,6 +396,9 @@ function appendLogToDOM(entry) {
     <span class="log-msg">${formatLogMsg(entry.msg)}</span>
   `;
   logTerminal.appendChild(row);
+  while (logTerminal.children.length > 100) {
+    logTerminal.removeChild(logTerminal.firstChild);
+  }
   logTerminal.scrollTop = logTerminal.scrollHeight;
 }
 

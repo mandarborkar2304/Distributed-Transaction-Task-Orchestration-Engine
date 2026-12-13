@@ -12,6 +12,7 @@ from src.models import JobTask, TaskStatus
 from src.redis_client import RedisDistributedLock
 from src.engine.handlers.payment import PaymentTaskHandler
 from src.engine.handlers.compute import ComputeTaskHandler
+from src.observability.metrics import tasks_total, execution_duration
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +135,6 @@ class Worker:
             success = False
             error_msg = None
 
-            from src.observability.metrics import tasks_total, execution_duration
             start_time = time.time()
 
             if handler:
@@ -210,8 +210,14 @@ class Worker:
     async def start(self):
         self._running = True
         while self._running:
-            processed = await self.run_once()
-            if processed == 0:
+            try:
+                processed = await self.run_once()
+                if processed == 0:
+                    await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error("Worker %s encountered error during run_once: %s", self.worker_id, e)
                 await asyncio.sleep(1)
 
     def stop(self):

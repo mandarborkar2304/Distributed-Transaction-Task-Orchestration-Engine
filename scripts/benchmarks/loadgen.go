@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -202,7 +203,7 @@ func main() {
 
 	// Compute percentiles.
 	aggMu.Lock()
-	sortDurations(latencies)
+	slices.Sort(latencies)
 	n := len(latencies)
 	if n > 0 {
 		p50 = latencies[n*50/100]
@@ -254,19 +255,6 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("load test passed", "tps", tps, "p95", p95, "success_rate", successRate)
-}
-
-// sortDurations sorts a []time.Duration in-place using insertion sort.
-func sortDurations(d []time.Duration) {
-	for i := 1; i < len(d); i++ {
-		key := d[i]
-		j := i - 1
-		for j >= 0 && d[j] > key {
-			d[j+1] = d[j]
-			j--
-		}
-		d[j+1] = key
-	}
 }
 
 // seedDB seeds count tasks directly into PostgreSQL via generate_series batch.

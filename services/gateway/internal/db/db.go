@@ -4,6 +4,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -125,7 +126,7 @@ func (p *Pool) UpsertJob(ctx context.Context, key, jobType, handlerName string, 
 	row := tx.QueryRow(ctx, insertJobSQL, key, jobType)
 	var job model.Job
 	err = row.Scan(&job.ID, &job.IdempotencyKey, &job.JobType, &job.Status, &job.CreatedAt)
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		// Conflict: idempotency key already exists — fetch the existing row.
 		if err2 := tx.Rollback(ctx); err2 != nil {
 			return model.Job{}, false, err2
@@ -176,7 +177,7 @@ func (p *Pool) GetJobByID(ctx context.Context, id uuid.UUID) (model.Job, bool, e
 	row := p.pool.QueryRow(ctx,
 		`SELECT id, idempotency_key, job_type, status, created_at FROM jobs WHERE id = $1`, id)
 	err := row.Scan(&job.ID, &job.IdempotencyKey, &job.JobType, &job.Status, &job.CreatedAt)
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Job{}, false, nil
 	}
 	if err != nil {

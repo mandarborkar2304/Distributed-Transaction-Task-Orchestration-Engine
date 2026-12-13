@@ -31,7 +31,7 @@ func NewHandler(pool *db.Pool, rc *cache.Client, logger *slog.Logger) http.Handl
 		reqCtx, reqCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer reqCancel()
 
-		idempKey := r.Header.Get("Idempotency-Key")
+		idempKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 		if idempKey == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"detail": "Idempotency-Key header is missing"})
 			metrics.RequestsTotal.WithLabelValues("POST", "400").Inc()

@@ -187,3 +187,27 @@ async def test_worker_fenced_out_when_ownership_changes(db_setup):
         assert t.status == TaskStatus.RUNNING
         assert t.locked_by == "worker-new-owner"
         assert j.status == TaskStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_worker_start_survives_transient_error(monkeypatch):
+    w = Worker(batch_size=1)
+    calls = 0
+
+    async def flaky_run_once():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient DB connection drop")
+        w.stop()
+        return 1
+
+    monkeypatch.setattr(w, "run_once", flaky_run_once)
+
+    async def fast_sleep(_):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    await w.start()
+    assert calls == 2

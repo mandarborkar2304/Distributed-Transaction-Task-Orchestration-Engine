@@ -6,6 +6,7 @@ from sqlalchemy.orm import selectinload
 
 from src.database import AsyncSessionLocal
 from src.models import JobTask, TaskStatus
+from src.observability.metrics import reclaimed_orphans
 from src.redis_client import redis_client
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,6 @@ class Watchdog:
             tasks = result.scalars().all()
             
             for task in tasks:
-                from src.observability.metrics import reclaimed_orphans
                 reclaimed_orphans.inc()
                 
                 # Delete any stale redis distributed lock for this task

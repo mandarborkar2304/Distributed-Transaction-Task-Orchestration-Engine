@@ -262,6 +262,34 @@ func TestCreateJobValidationAndGetJob(t *testing.T) {
 		t.Fatalf("expected 400 for empty job_type, got %d", resp.StatusCode)
 	}
 
+	// 1b. Whitespace-only Idempotency-Key -> 400
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/jobs", bytes.NewReader([]byte(`{"job_type":"compute","handler_name":"compute_handler"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "   ")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("POST whitespace key failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for whitespace Idempotency-Key, got %d", resp.StatusCode)
+	}
+
+	// 1c. Oversized body (> 1 MiB) -> 413
+	oversized := append([]byte(`{"job_type":"compute","handler_name":"compute_handler","payload":{"pad":"`), bytes.Repeat([]byte("a"), 1<<20+1024)...)
+	oversized = append(oversized, []byte(`"}}`)...)
+	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/jobs", bytes.NewReader(oversized))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "oversized-"+uuid.NewString())
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("POST oversized body failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized body, got %d", resp.StatusCode)
+	}
+
 	// 2. Valid POST -> 202, then GET /v1/jobs/{id} -> 200
 	key := "get-job-test-" + uuid.NewString()
 	defer func() { _ = rc.DeleteIdempotencyKey(ctx, key) }()

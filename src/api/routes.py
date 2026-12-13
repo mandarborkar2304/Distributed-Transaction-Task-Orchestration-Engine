@@ -5,12 +5,13 @@ from typing import Any, Dict
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy.dialects.postgresql import insert
 
 from src.database import get_db
 from src.redis_client import redis_client
-from src.models import Job, JobTask, TaskStatus
+from src.models import Job, JobTask
+from src.observability.metrics import idempotency_hits
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,14 @@ class JobCreateRequest(BaseModel):
     job_type: str
     handler_name: str
     payload: Dict[str, Any] = {}
+
+    @field_validator("job_type", "handler_name")
+    @classmethod
+    def _non_empty(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("must not be empty")
+        return cleaned
 
 
 class JobResponse(BaseModel):
@@ -35,8 +44,9 @@ async def create_job(
     idempotency_key: str = Header(None, alias="Idempotency-Key"),
     db: AsyncSession = Depends(get_db)
 ):
-    if not idempotency_key:
+    if not idempotency_key or not idempotency_key.strip():
         raise HTTPException(status_code=400, detail="Idempotency-Key header is missing")
+    idempotency_key = idempotency_key.strip()
 
     redis_key = f"idemp:{idempotency_key}"
     
@@ -44,7 +54,6 @@ async def create_job(
     try:
         cached_val = await redis_client.get(redis_key)
         if cached_val:
-            from src.observability.metrics import idempotency_hits
             idempotency_hits.inc()
             data = json.loads(cached_val)
             return JobResponse(job_id=data["job_id"], status=data["status"], cached=True)

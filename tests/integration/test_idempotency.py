@@ -51,3 +51,53 @@ async def test_idempotent_ingestion(db_setup):
         
         assert jobs_count == 1
         assert tasks_count == 1
+
+
+@pytest.mark.asyncio
+async def test_api_validation_get_job_and_demo_assets(db_setup):
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Whitespace Idempotency-Key -> 400
+        resp = await client.post(
+            "/v1/jobs",
+            json={"job_type": "payment", "handler_name": "payment_handler", "payload": {}},
+            headers={"Idempotency-Key": "   "},
+        )
+        assert resp.status_code == 400
+
+        # Empty job_type -> 422
+        resp = await client.post(
+            "/v1/jobs",
+            json={"job_type": "  ", "handler_name": "payment_handler", "payload": {}},
+            headers={"Idempotency-Key": f"val_{uuid.uuid4()}"},
+        )
+        assert resp.status_code == 422
+
+        # Valid create -> 202, then GET /v1/jobs/{job_id} -> 200
+        create_resp = await client.post(
+            "/v1/jobs",
+            json={"job_type": "compute", "handler_name": "compute_handler", "payload": {}},
+            headers={"Idempotency-Key": f"get_{uuid.uuid4()}"},
+        )
+        assert create_resp.status_code == 202
+        job_id = create_resp.json()["job_id"]
+
+        get_resp = await client.get(f"/v1/jobs/{job_id}")
+        assert get_resp.status_code == 200
+        assert get_resp.json()["id"] == job_id
+
+        assert (await client.get("/v1/jobs/not-a-uuid")).status_code == 400
+        assert (await client.get(f"/v1/jobs/{uuid.uuid4()}")).status_code == 404
+
+        # Demo console + split CSS/JS assets
+        demo_html = await client.get("/demo")
+        assert demo_html.status_code == 200
+        assert "text/html" in demo_html.headers["content-type"]
+
+        demo_css = await client.get("/styles.css")
+        assert demo_css.status_code == 200
+        assert "text/css" in demo_css.headers["content-type"]
+
+        demo_js = await client.get("/app.js")
+        assert demo_js.status_code == 200
+        assert "javascript" in demo_js.headers["content-type"]
