@@ -9,7 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from src.database import AsyncSessionLocal
 from src.models import JobTask, TaskStatus
-from src.redis_client import redis_client, RedisDistributedLock
+from src.redis_client import RedisDistributedLock
 from src.engine.handlers.payment import PaymentTaskHandler
 from src.engine.handlers.compute import ComputeTaskHandler
 
@@ -27,28 +27,45 @@ class Worker:
         self.batch_size = batch_size
         self._running = False
         
-    async def _heartbeat_loop(self, task_id, cancel_event: asyncio.Event):
+    async def _heartbeat_loop(self, task_id, lock: RedisDistributedLock, cancel_event: asyncio.Event):
         while not cancel_event.is_set():
             try:
                 # 10s wait, using wait_for allows quick cancellation
                 await asyncio.wait_for(cancel_event.wait(), timeout=10.0)
             except asyncio.TimeoutError:
-                # Renew heartbeat in PostgreSQL
+                # Renew heartbeat in PostgreSQL only while task is still owned by this worker
                 try:
                     async with AsyncSessionLocal() as session:
-                        stmt = update(JobTask).where(JobTask.id == task_id).values(
-                            heartbeat_at=datetime.now(timezone.utc)
+                        stmt = (
+                            update(JobTask)
+                            .where(
+                                JobTask.id == task_id,
+                                JobTask.status == TaskStatus.RUNNING,
+                                JobTask.locked_by == self.worker_id,
+                            )
+                            .values(heartbeat_at=datetime.now(timezone.utc))
                         )
-                        await session.execute(stmt)
+                        res = await session.execute(stmt)
                         await session.commit()
+                        if res.rowcount == 0:
+                            logger.warning(
+                                "Worker %s fenced out of DB heartbeat for task %s",
+                                self.worker_id,
+                                task_id,
+                            )
+                            break
                 except Exception as e:
                     logger.warning("Failed to renew DB heartbeat for task %s: %s", task_id, e)
 
-                # Renew Redis lock TTL
-                try:
-                    await redis_client.expire(f"lock:task:{task_id}", 60)
-                except Exception as e:
-                    logger.warning("Failed to renew Redis lock TTL for task %s: %s", task_id, e)
+                # Renew Redis lock TTL atomically via Lua CAS
+                renewed = await lock.renew()
+                if not renewed:
+                    logger.warning(
+                        "Worker %s fenced out of Redis lock for task %s",
+                        self.worker_id,
+                        task_id,
+                    )
+                    break
             except asyncio.CancelledError:
                 break
                 
@@ -57,10 +74,13 @@ class Worker:
         
     async def run_once(self):
         async with AsyncSessionLocal() as session:
-            # Poll and claim
+            # Poll and claim only tasks matching Python-registered handlers
             stmt = (
                 select(JobTask)
-                .where(JobTask.status == TaskStatus.PENDING)
+                .where(
+                    JobTask.status == TaskStatus.PENDING,
+                    JobTask.handler_name.in_(list(HANDLERS.keys())),
+                )
                 .order_by(JobTask.created_at.asc())
                 .limit(self.batch_size)
                 .with_for_update(skip_locked=True)
@@ -95,70 +115,87 @@ class Worker:
             return
 
         cancel_event = asyncio.Event()
-        heartbeat_task = asyncio.create_task(self._heartbeat_loop(task_id, cancel_event))
-        
+        heartbeat_task = asyncio.create_task(self._heartbeat_loop(task_id, lock, cancel_event))
+
         try:
             async with AsyncSessionLocal() as session:
                 result = await session.execute(
-                    select(JobTask).options(selectinload(JobTask.job)).where(JobTask.id == task_id)
+                    select(JobTask).where(JobTask.id == task_id)
                 )
                 task = result.scalars().first()
-                if not task:
+                if not task or task.status != TaskStatus.RUNNING or task.locked_by != self.worker_id:
                     return
-                
-                handler = HANDLERS.get(task.handler_name)
-                success = False
-                error_msg = None
-                
-                from src.observability.metrics import tasks_total, execution_duration
-                start_time = time.time()
-                
-                if handler:
-                    try:
-                        await handler.execute(task, task.payload)
-                        success = True
-                    except Exception as e:
-                        error_msg = str(e)
-                else:
-                    error_msg = f"Unknown handler: {task.handler_name}"
-                    
-                duration = time.time() - start_time
-                execution_duration.labels(handler=task.handler_name).observe(duration)
-                    
+                handler_name = task.handler_name
+                payload = task.payload
+                retry_count = task.retry_count
+                max_retries = task.max_retries
+
+            handler = HANDLERS.get(handler_name)
+            success = False
+            error_msg = None
+
+            from src.observability.metrics import tasks_total, execution_duration
+            start_time = time.time()
+
+            if handler:
+                try:
+                    await handler.execute(task, payload)
+                    success = True
+                except Exception as e:
+                    error_msg = str(e)
+            else:
+                error_msg = f"Unknown handler: {handler_name}"
+
+            duration = time.time() - start_time
+            execution_duration.labels(handler=handler_name).observe(duration)
+
+            if not success and retry_count + 1 < max_retries:
+                backoff = self.get_backoff(retry_count)
+                await asyncio.sleep(backoff)
+
+            async with AsyncSessionLocal() as session:
+                result = await session.execute(
+                    select(JobTask)
+                    .options(selectinload(JobTask.job))
+                    .where(JobTask.id == task_id)
+                    .with_for_update()
+                )
+                task = result.scalars().first()
+                if not task or task.status != TaskStatus.RUNNING or task.locked_by != self.worker_id:
+                    logger.warning(
+                        "Worker %s fenced out on outcome write for task %s",
+                        self.worker_id,
+                        task_id,
+                    )
+                    return
+
                 if success:
                     task.status = TaskStatus.COMPLETED
                     task.locked_by = None
                     task.heartbeat_at = None
-                    
+
                     if task.job:
                         task.job.status = TaskStatus.COMPLETED
-                        
-                    tasks_total.labels(status="COMPLETED", handler=task.handler_name).inc()
+
+                    tasks_total.labels(status="COMPLETED", handler=handler_name).inc()
+                elif task.retry_count + 1 >= task.max_retries:
+                    task.status = TaskStatus.DEAD_LETTER
+                    task.last_error = error_msg
+                    task.locked_by = None
+                    task.heartbeat_at = None
+
+                    if task.job:
+                        task.job.status = TaskStatus.FAILED
+
+                    tasks_total.labels(status="DEAD_LETTER", handler=handler_name).inc()
                 else:
-                    if task.retry_count + 1 >= task.max_retries:
-                        task.status = TaskStatus.DEAD_LETTER
-                        task.last_error = error_msg
-                        task.locked_by = None
-                        task.heartbeat_at = None
-                        
-                        if task.job:
-                            task.job.status = TaskStatus.FAILED
-                            
-                        tasks_total.labels(status="DEAD_LETTER", handler=task.handler_name).inc()
-                    else:
-                        tasks_total.labels(status="FAILED", handler=task.handler_name).inc()
-                        
-                        backoff = self.get_backoff(task.retry_count)
-                        task.last_error = error_msg
-                        await session.commit()
-                        
-                        await asyncio.sleep(backoff)
-                        
-                        task.status = TaskStatus.PENDING
-                        task.retry_count += 1
-                        task.locked_by = None
-                        task.heartbeat_at = None
-                        
+                    tasks_total.labels(status="FAILED", handler=handler_name).inc()
+                    task.last_error = error_msg
+                    task.status = TaskStatus.PENDING
+                    task.retry_count += 1
+                    task.locked_by = None
+                    task.heartbeat_at = None
+
                 await session.commit()
                 
         finally:

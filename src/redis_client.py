@@ -17,6 +17,15 @@ else
 end
 """
 
+# Atomic compare-and-swap Lua script: renews TTL only if the current value matches owner_id
+RENEW_LOCK_LUA = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("expire", KEYS[1], ARGV[2])
+else
+    return 0
+end
+"""
+
 
 class RedisDistributedLock:
     """Distributed lock using Redis with atomic Lua script for release."""
@@ -59,6 +68,17 @@ class RedisDistributedLock:
             return False
         finally:
             self._acquired = False
+
+    async def renew(self) -> bool:
+        """Renew lock TTL atomically via Lua CAS only if still held by owner_id."""
+        try:
+            res = await self.client.eval(
+                RENEW_LOCK_LUA, 1, self.key, self.owner_id, self.ttl_seconds
+            )
+            return bool(res == 1)
+        except Exception as e:
+            logger.warning("Error renewing distributed lock for %s: %s", self.key, e)
+            return False
 
     async def is_locked(self) -> bool:
         """Check if lock key is currently set in Redis."""

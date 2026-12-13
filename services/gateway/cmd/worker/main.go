@@ -30,7 +30,10 @@ const (
 	maxConcurrency    = 100 // max goroutines processing tasks simultaneously
 )
 
-var totalProcessed atomic.Int64
+var (
+	totalProcessed     atomic.Int64
+	registeredHandlers = []string{"compute_handler"}
+)
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -71,7 +74,7 @@ func main() {
 		default:
 		}
 
-		tasks, err := pool.ClaimPendingTasks(ctx, workerID, batchSize)
+		tasks, err := pool.ClaimPendingTasks(ctx, workerID, batchSize, registeredHandlers...)
 		if err != nil {
 			logger.Warn("claim failed", "err", err)
 			time.Sleep(pollInterval)
@@ -114,7 +117,14 @@ func processTask(
 		logger.Warn("could not acquire Redis lock, skipping", "task_id", taskIDStr)
 		return
 	}
-	defer rc.ReleaseLock(ctx, taskIDStr, workerID) //nolint:errcheck
+	// Release lock with an independent context so graceful shutdown still cleans up Redis.
+	defer func() {
+		relCtx, relCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer relCancel()
+		if _, relErr := rc.ReleaseLock(relCtx, taskIDStr, workerID); relErr != nil {
+			logger.Warn("ReleaseLock failed", "task_id", taskIDStr, "err", relErr)
+		}
+	}()
 
 	metrics.ActiveWorkers.Inc()
 	defer metrics.ActiveWorkers.Dec()
@@ -128,19 +138,29 @@ func processTask(
 			select {
 			case <-heartbeatDone:
 				return
+			case <-ctx.Done():
+				return
 			case <-ticker.C:
-				if hbErr := pool.RenewHeartbeat(ctx, task.ID); hbErr != nil {
+				renewed, hbErr := pool.RenewHeartbeat(ctx, task.ID, workerID)
+				if hbErr != nil {
 					logger.Warn("heartbeat renewal failed", "task_id", taskIDStr, "err", hbErr)
+				} else if !renewed {
+					logger.Warn("heartbeat fenced: lock lost", "task_id", taskIDStr)
+					return
 				}
-				if lockErr := rc.RenewLock(ctx, taskIDStr); lockErr != nil {
+				lockRenewed, lockErr := rc.RenewLock(ctx, taskIDStr, workerID)
+				if lockErr != nil {
 					logger.Warn("lock renewal failed", "task_id", taskIDStr, "err", lockErr)
+				} else if !lockRenewed {
+					logger.Warn("redis lock renewal fenced: owner changed", "task_id", taskIDStr)
+					return
 				}
 			}
 		}
 	}()
 	defer close(heartbeatDone)
 
-	// Simulate task execution (Go-native handler).
+	// Execute Go-native handler.
 	execErr := executeHandler(ctx, task)
 
 	// Use an independent context for status updates so in-flight tasks cleanly record outcome on shutdown.
@@ -148,8 +168,14 @@ func processTask(
 	defer writeCancel()
 
 	if execErr == nil {
-		if err := pool.CompleteTask(writeCtx, task.ID, task.JobID); err != nil {
+		completed, err := pool.CompleteTask(writeCtx, task.ID, task.JobID, workerID)
+		if err != nil {
 			logger.Error("CompleteTask DB write failed", "task_id", taskIDStr, "err", err)
+			return
+		}
+		if !completed {
+			logger.Warn("CompleteTask fenced: task no longer owned by worker", "task_id", taskIDStr, "worker_id", workerID)
+			return
 		}
 		metrics.WorkerTasksCompleted.WithLabelValues("completed").Inc()
 		count := totalProcessed.Add(1)
@@ -158,38 +184,39 @@ func processTask(
 		}
 	} else {
 		errMsg := execErr.Error()
+		if task.RetryCount+1 < task.MaxRetries {
+			backoff := exponentialBackoff(task.RetryCount)
+			time.Sleep(backoff)
+		}
+		updated, err := pool.FailTask(writeCtx, task.ID, task.JobID, workerID, errMsg, task.RetryCount, task.MaxRetries)
+		if err != nil {
+			logger.Error("FailTask DB write failed", "task_id", taskIDStr, "err", err)
+			return
+		}
+		if !updated {
+			logger.Warn("FailTask fenced: task no longer owned by worker", "task_id", taskIDStr, "worker_id", workerID)
+			return
+		}
 		if task.RetryCount+1 >= task.MaxRetries {
 			metrics.WorkerTasksCompleted.WithLabelValues("dead_letter").Inc()
 			logger.Warn("task dead-lettered", "task_id", taskIDStr, "retries", task.RetryCount)
 		} else {
-			backoff := exponentialBackoff(task.RetryCount)
-			time.Sleep(backoff)
 			metrics.WorkerTasksCompleted.WithLabelValues("failed").Inc()
 			logger.Warn("task failed, will retry", "task_id", taskIDStr, "retry", task.RetryCount+1)
-		}
-		if err := pool.FailTask(writeCtx, task.ID, errMsg, task.RetryCount, task.MaxRetries); err != nil {
-			logger.Error("FailTask DB write failed", "task_id", taskIDStr, "err", err)
 		}
 	}
 }
 
 // executeHandler is the Go-native task dispatcher.
-// In production this would match handler_name to registered Go handler functions.
-// Unrecognised handlers are delegated to the shared Python worker queue via PostgreSQL status.
+// Only handlers listed in registeredHandlers are claimed by this worker.
 func executeHandler(_ context.Context, task model.JobTask) error {
 	switch task.HandlerName {
 	case "compute_handler":
 		// Simulate compute work with configurable stage delay.
 		time.Sleep(5 * time.Millisecond)
 		return nil
-	case "payment_handler":
-		// Simulate payment processing latency.
-		time.Sleep(10 * time.Millisecond)
-		return nil
 	default:
-		// Unknown handler: return an error so the task remains available
-		// for the Python worker pool to pick up.
-		return fmt.Errorf("no Go handler registered for %q; delegating to Python worker pool", task.HandlerName)
+		return fmt.Errorf("no Go handler registered for %q", task.HandlerName)
 	}
 }
 

@@ -125,10 +125,13 @@ func TestWorkerSkipLockedContention(t *testing.T) {
 	// Verify zero double-claims: len(seededClaimed) == len(unique claimed)
 	seen := make(map[uuid.UUID]string) // taskID -> workerID
 	for _, task := range seededClaimed {
-		lockedBy := "unknown"
-		if task.LockedBy != nil {
-			lockedBy = *task.LockedBy
+		if task.Status != model.StatusRunning {
+			t.Fatalf("expected claimed task %s to have status RUNNING, got %s", task.ID, task.Status)
 		}
+		if task.LockedBy == nil || *task.LockedBy == "" {
+			t.Fatalf("expected claimed task %s to have non-empty LockedBy", task.ID)
+		}
+		lockedBy := *task.LockedBy
 		if prevWorker, alreadyClaimed := seen[task.ID]; alreadyClaimed {
 			t.Fatalf("FATAL INVARIANT VIOLATION: task %s was double-claimed by %s and %s",
 				task.ID, prevWorker, lockedBy)
@@ -172,13 +175,26 @@ func TestRedisDistributedLockLeaseAndLuaRelease(t *testing.T) {
 		t.Fatalf("Worker A failed to acquire lock: ok=%v, err=%v", ok, err)
 	}
 
-	// 2. Worker B fails to acquire same lock
+	// 2. Worker B fails to acquire same lock or renew Worker A's lock
 	ok, err = rc.AcquireLock(ctx, taskID, workerB)
 	if err != nil {
 		t.Fatalf("Worker B acquire check error: %v", err)
 	}
 	if ok {
 		t.Fatalf("Worker B acquired lock held by Worker A! Mutual exclusion violated.")
+	}
+
+	renewed, err := rc.RenewLock(ctx, taskID, workerB)
+	if err != nil {
+		t.Fatalf("Worker B renew call error: %v", err)
+	}
+	if renewed {
+		t.Fatalf("Worker B renewed Worker A's lock! Lua CAS ownership failed.")
+	}
+
+	renewed, err = rc.RenewLock(ctx, taskID, workerA)
+	if err != nil || !renewed {
+		t.Fatalf("Worker A failed to renew own lock: renewed=%v, err=%v", renewed, err)
 	}
 
 	// 3. Worker B attempts to release Worker A's lock (should be rejected by Lua CAS)
@@ -267,8 +283,8 @@ func TestWorkerHeartbeatTickerUpdatesDB(t *testing.T) {
 			case <-tickerDone:
 				return
 			case <-ticker.C:
-				_ = pool.RenewHeartbeat(ctx, taskID)
-				_ = rc.RenewLock(ctx, taskIDStr)
+				_, _ = pool.RenewHeartbeat(ctx, taskID, "worker-hb-test")
+				_, _ = rc.RenewLock(ctx, taskIDStr, "worker-hb-test")
 				tickCount.Add(1)
 			}
 		}
@@ -297,5 +313,167 @@ func TestWorkerHeartbeatTickerUpdatesDB(t *testing.T) {
 
 	t.Logf("Heartbeat ticker PASS: updated timestamp from %v to %v across %d ticks",
 		staleTime.Format(time.RFC3339), updatedHeartbeat.Format(time.RFC3339), tickCount.Load())
+}
+
+// TestWorkerHandlerFilteringAndFencing verifies:
+// 1. ClaimPendingTasks with handler filters leaves other handlers PENDING.
+// 2. RenewHeartbeat and CompleteTask fence out non-owning workers.
+func TestWorkerHandlerFilteringAndFencing(t *testing.T) {
+	ctx := context.Background()
+
+	pool, err := db.New(ctx, getTestDSN())
+	if err != nil {
+		t.Fatalf("connect DB failed: %v", err)
+	}
+	defer pool.Close()
+
+	_ = pool.Exec(ctx, `DELETE FROM jobs WHERE status = 'PENDING'`)
+
+	computeJobID := uuid.New()
+	paymentJobID := uuid.New()
+	computeTaskID := uuid.New()
+	paymentTaskID := uuid.New()
+
+	for _, j := range []struct {
+		id  uuid.UUID
+		key string
+	}{
+		{computeJobID, fmt.Sprintf("filter-compute-%s", computeJobID)},
+		{paymentJobID, fmt.Sprintf("filter-payment-%s", paymentJobID)},
+	} {
+		if err := pool.Exec(ctx,
+			`INSERT INTO jobs (id, idempotency_key, job_type, status, created_at)
+			 VALUES ($1, $2, 'test_filter', 'PENDING', now())`, j.id, j.key); err != nil {
+			t.Fatalf("insert job failed: %v", err)
+		}
+	}
+	defer func() {
+		_ = pool.Exec(ctx, `DELETE FROM jobs WHERE id = ANY($1)`, []uuid.UUID{computeJobID, paymentJobID})
+	}()
+
+	if err := pool.Exec(ctx,
+		`INSERT INTO job_tasks (id, job_id, handler_name, status, payload, retry_count, max_retries, created_at, updated_at)
+		 VALUES ($1, $2, 'compute_handler', 'PENDING', '{}', 0, 3, now(), now()),
+		        ($3, $4, 'payment_handler', 'PENDING', '{}', 0, 3, now(), now())`,
+		computeTaskID, computeJobID, paymentTaskID, paymentJobID); err != nil {
+		t.Fatalf("insert tasks failed: %v", err)
+	}
+
+	claimed, err := pool.ClaimPendingTasks(ctx, "go-worker-owner", 10, "compute_handler")
+	if err != nil {
+		t.Fatalf("ClaimPendingTasks failed: %v", err)
+	}
+	if len(claimed) != 1 || claimed[0].ID != computeTaskID {
+		t.Fatalf("expected only compute_handler task %s to be claimed, got %+v", computeTaskID, claimed)
+	}
+
+	// payment_handler must remain PENDING for Python workers.
+	var paymentStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM job_tasks WHERE id = $1`, paymentTaskID).Scan(&paymentStatus); err != nil {
+		t.Fatalf("query payment task failed: %v", err)
+	}
+	if paymentStatus != "PENDING" {
+		t.Fatalf("expected payment_handler task to stay PENDING, got %s", paymentStatus)
+	}
+
+	// Wrong worker must be fenced out of heartbeat and completion.
+	renewed, err := pool.RenewHeartbeat(ctx, computeTaskID, "wrong-worker")
+	if err != nil {
+		t.Fatalf("RenewHeartbeat wrong worker error: %v", err)
+	}
+	if renewed {
+		t.Fatalf("expected RenewHeartbeat for wrong-worker to be fenced out")
+	}
+
+	completed, err := pool.CompleteTask(ctx, computeTaskID, computeJobID, "wrong-worker")
+	if err != nil {
+		t.Fatalf("CompleteTask wrong worker error: %v", err)
+	}
+	if completed {
+		t.Fatalf("expected CompleteTask for wrong-worker to be fenced out")
+	}
+
+	// Owning worker succeeds.
+	completed, err = pool.CompleteTask(ctx, computeTaskID, computeJobID, "go-worker-owner")
+	if err != nil || !completed {
+		t.Fatalf("expected CompleteTask for owner to succeed, completed=%v err=%v", completed, err)
+	}
+
+	var jobStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM jobs WHERE id = $1`, computeJobID).Scan(&jobStatus); err != nil {
+		t.Fatalf("query compute job failed: %v", err)
+	}
+	if jobStatus != "COMPLETED" {
+		t.Fatalf("expected parent job status COMPLETED, got %s", jobStatus)
+	}
+}
+
+// TestFailTaskDeadLetterMarksParentJobFailed verifies that when Go's FailTask
+// transitions a task to DEAD_LETTER, it also marks the parent job FAILED,
+// and fences out non-owning workers.
+func TestFailTaskDeadLetterMarksParentJobFailed(t *testing.T) {
+	ctx := context.Background()
+
+	pool, err := db.New(ctx, getTestDSN())
+	if err != nil {
+		t.Fatalf("connect DB failed: %v", err)
+	}
+	defer pool.Close()
+
+	_ = pool.Exec(ctx, `DELETE FROM jobs WHERE status = 'PENDING'`)
+
+	jobID := uuid.New()
+	taskID := uuid.New()
+
+	if err := pool.Exec(ctx,
+		`INSERT INTO jobs (id, idempotency_key, job_type, status, created_at)
+		 VALUES ($1, $2, 'test_dlq', 'PENDING', now())`,
+		jobID, fmt.Sprintf("dlq-test-%s", jobID)); err != nil {
+		t.Fatalf("insert job failed: %v", err)
+	}
+	defer func() {
+		_ = pool.Exec(ctx, `DELETE FROM jobs WHERE id = $1`, jobID)
+	}()
+
+	if err := pool.Exec(ctx,
+		`INSERT INTO job_tasks (id, job_id, handler_name, status, payload, retry_count, max_retries, created_at, updated_at)
+		 VALUES ($1, $2, 'compute_handler', 'PENDING', '{}', 2, 3, now(), now())`,
+		taskID, jobID); err != nil {
+		t.Fatalf("insert task failed: %v", err)
+	}
+
+	claimed, err := pool.ClaimPendingTasks(ctx, "go-worker-dlq", 5, "compute_handler")
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("expected 1 claimed task, got %d, err=%v", len(claimed), err)
+	}
+
+	// Wrong worker cannot fail/DLQ the task.
+	updated, err := pool.FailTask(ctx, taskID, jobID, "wrong-worker", "boom", 2, 3)
+	if err != nil {
+		t.Fatalf("FailTask wrong worker error: %v", err)
+	}
+	if updated {
+		t.Fatalf("expected FailTask for wrong-worker to be fenced out")
+	}
+
+	// Owning worker exhausts retries -> DEAD_LETTER + parent job FAILED.
+	updated, err = pool.FailTask(ctx, taskID, jobID, "go-worker-dlq", "boom", 2, 3)
+	if err != nil || !updated {
+		t.Fatalf("expected FailTask for owner to succeed, updated=%v err=%v", updated, err)
+	}
+
+	var taskStatus, jobStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM job_tasks WHERE id = $1`, taskID).Scan(&taskStatus); err != nil {
+		t.Fatalf("query task status failed: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM jobs WHERE id = $1`, jobID).Scan(&jobStatus); err != nil {
+		t.Fatalf("query job status failed: %v", err)
+	}
+	if taskStatus != "DEAD_LETTER" {
+		t.Fatalf("expected task status DEAD_LETTER, got %s", taskStatus)
+	}
+	if jobStatus != "FAILED" {
+		t.Fatalf("expected parent job status FAILED, got %s", jobStatus)
+	}
 }
 

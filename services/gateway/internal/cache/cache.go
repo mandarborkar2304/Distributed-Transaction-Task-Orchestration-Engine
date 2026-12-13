@@ -23,6 +23,14 @@ else
     return 0
 end`
 
+// renewLockLua atomically extends the lock TTL only if ownerID still holds it.
+const renewLockLua = `
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("expire", KEYS[1], ARGV[2])
+else
+    return 0
+end`
+
 // Client wraps go-redis with idempotency and distributed lock helpers.
 type Client struct {
 	rdb *redis.Client
@@ -75,9 +83,13 @@ func (c *Client) AcquireLock(ctx context.Context, taskID, ownerID string) (bool,
 	return ok, err
 }
 
-// RenewLock extends the TTL of a held lock. Called every heartbeat tick.
-func (c *Client) RenewLock(ctx context.Context, taskID string) error {
-	return c.rdb.Expire(ctx, lockKey(taskID), lockTTL).Err()
+// RenewLock extends the TTL of a held lock via Lua CAS — only if ownerID still owns it.
+func (c *Client) RenewLock(ctx context.Context, taskID, ownerID string) (bool, error) {
+	res, err := c.rdb.Eval(ctx, renewLockLua, []string{lockKey(taskID)}, ownerID, int(lockTTL.Seconds())).Int()
+	if err != nil {
+		return false, fmt.Errorf("lua renew lock: %w", err)
+	}
+	return res == 1, nil
 }
 
 // ReleaseLock releases the lock atomically via Lua CAS — only if ownerID matches.

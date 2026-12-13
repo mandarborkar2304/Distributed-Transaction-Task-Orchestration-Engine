@@ -37,6 +37,10 @@ async def test_redis_distributed_lock_cas_lua():
     assert await lock1.is_locked() is True
     assert await redis_client.get(lock_key) == worker_1
 
+    # Worker 1 can renew its own lock; Worker 2 cannot
+    assert await lock1.renew() is True
+    assert await lock2.renew() is False
+
     # Worker 1 releases its own lock (Lua CAS succeeds)
     assert await lock1.release() is True
     assert await lock1.is_locked() is False

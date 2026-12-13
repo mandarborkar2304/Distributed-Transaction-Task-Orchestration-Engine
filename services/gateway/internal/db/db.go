@@ -171,22 +171,37 @@ func (p *Pool) fetchJobByKey(ctx context.Context, key string) (model.Job, error)
 }
 
 // ClaimPendingTasks claims up to batchSize PENDING tasks using SELECT FOR UPDATE SKIP LOCKED.
+// If handlers are provided, only tasks matching one of those handler_name values are claimed.
 // All claimed tasks are atomically flipped to RUNNING within the same transaction.
-func (p *Pool) ClaimPendingTasks(ctx context.Context, workerID string, batchSize int) ([]model.JobTask, error) {
+func (p *Pool) ClaimPendingTasks(ctx context.Context, workerID string, batchSize int, handlers ...string) ([]model.JobTask, error) {
 	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("begin claim tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	rows, err := tx.Query(ctx, `
-		SELECT id, job_id, handler_name, status, payload, retry_count, max_retries,
-		       locked_by, heartbeat_at, last_error, created_at, updated_at
-		FROM job_tasks
-		WHERE status = 'PENDING'
-		ORDER BY created_at ASC
-		LIMIT $1
-		FOR UPDATE SKIP LOCKED`, batchSize)
+	var (
+		rows pgx.Rows
+	)
+	if len(handlers) > 0 {
+		rows, err = tx.Query(ctx, `
+			SELECT id, job_id, handler_name, status, payload, retry_count, max_retries,
+			       locked_by, heartbeat_at, last_error, created_at, updated_at
+			FROM job_tasks
+			WHERE status = 'PENDING' AND handler_name = ANY($2)
+			ORDER BY created_at ASC
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED`, batchSize, handlers)
+	} else {
+		rows, err = tx.Query(ctx, `
+			SELECT id, job_id, handler_name, status, payload, retry_count, max_retries,
+			       locked_by, heartbeat_at, last_error, created_at, updated_at
+			FROM job_tasks
+			WHERE status = 'PENDING'
+			ORDER BY created_at ASC
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED`, batchSize)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("query SKIP LOCKED: %w", err)
 	}
@@ -223,58 +238,104 @@ func (p *Pool) ClaimPendingTasks(ctx context.Context, workerID string, batchSize
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit claim: %w", err)
 	}
+
+	for i := range tasks {
+		owner := workerID
+		hb := now
+		tasks[i].Status = model.StatusRunning
+		tasks[i].LockedBy = &owner
+		tasks[i].HeartbeatAt = &hb
+		tasks[i].UpdatedAt = now
+	}
 	return tasks, nil
 }
 
-// CompleteTask marks a task as COMPLETED and its parent job as COMPLETED.
-func (p *Pool) CompleteTask(ctx context.Context, taskID, jobID uuid.UUID) error {
+// CompleteTask marks a task as COMPLETED and its parent job as COMPLETED, fenced on workerID.
+// Returns (false, nil) if the task was already reclaimed or completed by another worker.
+func (p *Pool) CompleteTask(ctx context.Context, taskID, jobID uuid.UUID, workerID string) (bool, error) {
 	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	_, err = tx.Exec(ctx,
-		`UPDATE job_tasks SET status='COMPLETED', locked_by=NULL, heartbeat_at=NULL, updated_at=now() WHERE id=$1`,
-		taskID)
+	tag, err := tx.Exec(ctx,
+		`UPDATE job_tasks
+		 SET status='COMPLETED', locked_by=NULL, heartbeat_at=NULL, updated_at=now()
+		 WHERE id=$1 AND status='RUNNING' AND locked_by=$2`,
+		taskID, workerID)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
 	}
 	_, err = tx.Exec(ctx, `UPDATE jobs SET status='COMPLETED' WHERE id=$1`, jobID)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-// FailTask increments retry_count; if exhausted, moves to DEAD_LETTER.
-func (p *Pool) FailTask(ctx context.Context, taskID uuid.UUID, errMsg string, retryCount, maxRetries int) error {
+// FailTask increments retry_count or moves to DEAD_LETTER (and marks parent job FAILED), fenced on workerID.
+// Returns (false, nil) if the task is no longer owned by workerID.
+func (p *Pool) FailTask(ctx context.Context, taskID, jobID uuid.UUID, workerID, errMsg string, retryCount, maxRetries int) (bool, error) {
 	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	var tagRows int64
 	if retryCount+1 >= maxRetries {
-		_, err = tx.Exec(ctx,
-			`UPDATE job_tasks SET status='DEAD_LETTER', last_error=$1, locked_by=NULL, heartbeat_at=NULL, updated_at=now() WHERE id=$2`,
-			errMsg, taskID)
+		tag, execErr := tx.Exec(ctx,
+			`UPDATE job_tasks
+			 SET status='DEAD_LETTER', last_error=$1, locked_by=NULL, heartbeat_at=NULL, updated_at=now()
+			 WHERE id=$2 AND status='RUNNING' AND locked_by=$3`,
+			errMsg, taskID, workerID)
+		if execErr != nil {
+			return false, execErr
+		}
+		tagRows = tag.RowsAffected()
+		if tagRows == 0 {
+			return false, nil
+		}
+		if _, err = tx.Exec(ctx, `UPDATE jobs SET status='FAILED' WHERE id=$1`, jobID); err != nil {
+			return false, err
+		}
 	} else {
-		_, err = tx.Exec(ctx,
-			`UPDATE job_tasks SET status='PENDING', retry_count=retry_count+1, last_error=$1, locked_by=NULL, heartbeat_at=NULL, updated_at=now() WHERE id=$2`,
-			errMsg, taskID)
+		tag, execErr := tx.Exec(ctx,
+			`UPDATE job_tasks
+			 SET status='PENDING', retry_count=retry_count+1, last_error=$1, locked_by=NULL, heartbeat_at=NULL, updated_at=now()
+			 WHERE id=$2 AND status='RUNNING' AND locked_by=$3`,
+			errMsg, taskID, workerID)
+		if execErr != nil {
+			return false, execErr
+		}
+		tagRows = tag.RowsAffected()
+		if tagRows == 0 {
+			return false, nil
+		}
 	}
-	if err != nil {
-		return err
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
 	}
-	return tx.Commit(ctx)
+	return true, nil
 }
 
-// RenewHeartbeat updates heartbeat_at for a running task.
-func (p *Pool) RenewHeartbeat(ctx context.Context, taskID uuid.UUID) error {
-	_, err := p.pool.Exec(ctx,
-		`UPDATE job_tasks SET heartbeat_at=now(), updated_at=now() WHERE id=$1`, taskID)
-	return err
+// RenewHeartbeat updates heartbeat_at for a running task only if still owned by workerID.
+func (p *Pool) RenewHeartbeat(ctx context.Context, taskID uuid.UUID, workerID string) (bool, error) {
+	tag, err := p.pool.Exec(ctx,
+		`UPDATE job_tasks SET heartbeat_at=now(), updated_at=now()
+		 WHERE id=$1 AND status='RUNNING' AND locked_by=$2`,
+		taskID, workerID)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // SeedTasks inserts count synthetic PENDING tasks via a batch pipeline for load testing.

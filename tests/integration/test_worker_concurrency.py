@@ -73,3 +73,69 @@ async def test_worker_failure_backoff(db_setup):
         t = await session.get(JobTask, task_id)
         assert t.status == TaskStatus.DEAD_LETTER
         assert t.retry_count == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_skips_unregistered_handlers(db_setup):
+    async with AsyncSessionLocal() as session:
+        job_unknown = Job(idempotency_key=f"unknown_{uuid.uuid4()}", job_type="custom")
+        job_payment = Job(idempotency_key=f"pay_{uuid.uuid4()}", job_type="payment")
+        session.add_all([job_unknown, job_payment])
+        await session.flush()
+
+        task_unknown = JobTask(
+            job_id=job_unknown.id,
+            handler_name="go_only_custom_handler",
+            payload={},
+        )
+        task_payment = JobTask(
+            job_id=job_payment.id,
+            handler_name="payment_handler",
+            payload={"latency": 0},
+        )
+        session.add_all([task_unknown, task_payment])
+        await session.commit()
+        unknown_id = task_unknown.id
+        payment_id = task_payment.id
+
+    w = Worker(batch_size=10)
+    processed = await w.run_once()
+    assert processed == 1
+
+    async with AsyncSessionLocal() as session:
+        t_unknown = await session.get(JobTask, unknown_id)
+        t_payment = await session.get(JobTask, payment_id)
+        assert t_unknown.status == TaskStatus.PENDING
+        assert t_unknown.retry_count == 0
+        assert t_payment.status == TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_worker_fenced_out_when_ownership_changes(db_setup):
+    async with AsyncSessionLocal() as session:
+        job = Job(idempotency_key=f"fence_{uuid.uuid4()}", job_type="payment")
+        session.add(job)
+        await session.flush()
+
+        task = JobTask(
+            job_id=job.id,
+            handler_name="payment_handler",
+            status=TaskStatus.RUNNING,
+            locked_by="worker-new-owner",
+            payload={"latency": 0},
+        )
+        session.add(task)
+        await session.commit()
+        task_id = task.id
+        job_id = job.id
+
+    # Stale worker attempts to process task it no longer owns in DB
+    stale_worker = Worker(worker_id="worker-stale-owner")
+    await stale_worker._process_task(task_id)
+
+    async with AsyncSessionLocal() as session:
+        t = await session.get(JobTask, task_id)
+        j = await session.get(Job, job_id)
+        assert t.status == TaskStatus.RUNNING
+        assert t.locked_by == "worker-new-owner"
+        assert j.status == TaskStatus.PENDING
