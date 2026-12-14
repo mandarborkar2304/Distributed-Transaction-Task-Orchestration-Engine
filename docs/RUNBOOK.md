@@ -113,14 +113,14 @@ The Go Gateway is configured with `pgxpool.Config{MaxConns: 150, MinConns: 25}`.
 When [`docs/migrations/001_partition_job_tasks.sql`](migrations/001_partition_job_tasks.sql) is active, monthly partitions must be provisioned ahead of time to avoid routing traffic to `job_tasks_default`.
 
 #### 1. Provision New Future Monthly Partition
-Run this at least 7 days before the start of a new calendar month:
+`001_partition_job_tasks.sql` provisions monthly partitions through June 2027 (`job_tasks_2027_06`). Provision upcoming months at least 7 days before the start of a new calendar month:
 
 ```sql
 BEGIN;
 
--- Example: Provision partition for January 2027
-CREATE TABLE IF NOT EXISTS job_tasks_2027_01 PARTITION OF job_tasks
-    FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2027-02-01 00:00:00+00');
+-- Example: Provision partition for July 2027
+CREATE TABLE IF NOT EXISTS job_tasks_2027_07 PARTITION OF job_tasks
+    FOR VALUES FROM ('2027-07-01 00:00:00+00') TO ('2027-08-01 00:00:00+00');
 
 COMMIT;
 ```
@@ -168,9 +168,9 @@ redis-cli TTL "lock:task:<task_uuid>"
 ```
 
 **Step 3 — Watchdog Verification**:
-The autonomous Python Watchdog sweeps every 15 seconds. If `heartbeat_at < NOW() - INTERVAL '30 seconds'`, the Watchdog automatically:
+The autonomous Python Watchdog sweeps every 15 seconds (started alongside the Python worker in Docker Compose via `python -m src.engine.runner`). If `heartbeat_at < NOW() - INTERVAL '30 seconds'`, the Watchdog automatically:
 1. Deletes the Redis lock key `lock:task:<task_uuid>`.
-2. Resets the task to `PENDING` (if `retry_count + 1 < max_retries`).
+2. Resets the task to `PENDING` and clears `next_run_at` (if `retry_count + 1 < max_retries`).
 3. Clears `locked_by` and `heartbeat_at`.
 
 If the Watchdog is stopped or disconnected, manually trigger recovery:
@@ -180,6 +180,7 @@ BEGIN;
 UPDATE job_tasks
 SET status = 'PENDING',
     retry_count = retry_count + 1,
+    next_run_at = NULL,
     locked_by = NULL,
     heartbeat_at = NULL,
     last_error = 'Manual recovery: worker crash confirmed by SRE'
@@ -225,6 +226,7 @@ BEGIN;
 UPDATE job_tasks
 SET status = 'PENDING',
     retry_count = 0,
+    next_run_at = NULL,
     locked_by = NULL,
     heartbeat_at = NULL,
     last_error = NULL

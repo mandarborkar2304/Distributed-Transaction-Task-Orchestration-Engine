@@ -22,7 +22,7 @@ This document specifies the HTTP API interfaces and Prometheus metric catalogs f
 | **High-Throughput Gateway** | Go Gateway (`services/gateway`) | `:8080` | High-volume external webhooks, payment ingestion, and rapid deduplication | Goroutines + `pgxpool` | **1,000+ req/s** (observed 1,133 RPS) |
 | **Coordination & Admin** | Python FastAPI (`src/`) | `:8000` | Administrative control, complex DAG queries, workflow orchestration | Uvicorn Workers + asyncio | **150+ req/s** |
 
-Both endpoints share the identical JSON schema, idempotency headers, and deduplication behavior.
+Both endpoints share the identical JSON schema, `Idempotency-Key` header validation (non-empty, max 128 characters), `job_type`/`handler_name` bounds (non-empty, max 64 characters), `GET /v1/jobs/{job_id}` introspection, and `/demo` visualizer routes (`/demo`, `/styles.css`, `/app.js`).
 
 ---
 
@@ -153,12 +153,13 @@ Readiness and liveness probes for container orchestrators (Kubernetes / Docker C
 |---|---|---|---|
 | **Go Gateway** | `GET http://localhost:8080/healthz` | `ok` | `200 OK` |
 | **Python API** | `GET http://localhost:8000/health` | `{"status": "healthy"}` | `200 OK` |
+| **Demo UI (Both)** | `GET /demo` (+ `/styles.css`, `/app.js`) | Interactive Visualizer HTML/CSS/JS | `200 OK` |
 
 ---
 
 ## 5. Go Gateway Prometheus Catalog (`:8080/metrics`)
 
-Exposed by the Go runtime at `http://localhost:8080/metrics` using the official `prometheus/client_golang` package.
+Exposed by the Go runtime at `http://localhost:8080/metrics` (with `Access-Control-Allow-Origin: *` for browser live telemetry) using the official `prometheus/client_golang` package.
 
 ### 5.1 Ingestion Metrics
 

@@ -36,8 +36,8 @@ flowchart TD
     end
 
     subgraph WorkerTier ["Worker Tier"]
-        GoWorker["Go Worker Pool (cmd/worker)<br/>• 50-task batch claims via SKIP LOCKED<br/>• Autonomous time.NewTicker heartbeats<br/>• Sub-millisecond compute/payment dispatch"]
-        PyWorker["Python Worker Sandbox (src/engine)<br/>• 10-task batch claims via SKIP LOCKED<br/>• asyncio.wait_for heartbeat renewal<br/>• Delegated Python handlers"]
+        GoWorker["Go Worker Pool (cmd/worker)<br/>• 50-task batch claims via SKIP LOCKED<br/>• Autonomous time.NewTicker heartbeats (Lua CAS)<br/>• Handler-filtered compute_handler dispatch"]
+        PyWorker["Python Worker & Runner (src/engine)<br/>• 10-task batch claims via SKIP LOCKED<br/>• asyncio.wait_for heartbeat renewal (Lua CAS)<br/>• Handlers: payment_handler, compute_handler"]
     end
 
     subgraph RecoveryTier ["Recovery & Observability Tier"]
@@ -64,7 +64,7 @@ flowchart TD
 
 - **Ingestion Acceleration**: External clients route high-throughput write traffic directly to the Go Gateway (`:8080`), achieving **1,133+ req/s** sustained throughput with sub-second p95 latency under 500 concurrent virtual users.
 - **Worker Draining**: The Go worker pool consumes tasks in 50-task batches, sustaining **560 tasks/s** drain rates across 2 workers with zero lock contention.
-- **Compatibility & Recovery**: The Python FastAPI service (`:8000`) provides job introspection and management, while the autonomous Python Watchdog monitors worker health and orchestrates dead-letter queue routing.
+- **Compatibility & Recovery**: Both the Go Gateway (`:8080`) and Python FastAPI service (`:8000`) expose job introspection (`GET /v1/jobs/{job_id}`) and the interactive `/demo` visualizer, while the autonomous Python Watchdog (`src/engine/runner.py`) monitors worker health and orchestrates dead-letter queue routing.
 
 ---
 
@@ -109,9 +109,9 @@ Stores parent job records and serves as the deduplication anchor.
 ```sql
 CREATE TABLE jobs (
     id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    idempotency_key  VARCHAR(128) UNIQUE NOT NULL,
+    idempotency_key  VARCHAR(128) NOT NULL,
     job_type         VARCHAR(64) NOT NULL,
-    status           VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+    status           taskstatus NOT NULL DEFAULT 'PENDING',
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -129,10 +129,11 @@ CREATE TABLE job_tasks (
     id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     job_id        UUID NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
     handler_name  VARCHAR(64) NOT NULL,
-    status        VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+    status        taskstatus NOT NULL DEFAULT 'PENDING',
     payload       JSONB NOT NULL DEFAULT '{}',
     retry_count   INTEGER NOT NULL DEFAULT 0,
     max_retries   INTEGER NOT NULL DEFAULT 3,
+    next_run_at   TIMESTAMPTZ,
     locked_by     VARCHAR(64),
     heartbeat_at  TIMESTAMPTZ,
     last_error    TEXT,
@@ -194,8 +195,10 @@ The Go Ingestion Gateway is designed to maximize raw network throughput and mini
 ```
 Inbound HTTP Request: POST /v1/jobs
   │
-  ├── 1. Header Validation: Idempotency-Key present?
-  │      No ──► Return 400 Bad Request (Zero DB/Redis allocation)
+  ├── 1. Header & Body Validation:
+  │      • Non-empty Idempotency-Key (<= 128 chars) -> else 400
+  │      • Request body <= 1 MiB -> else 413 Payload Too Large
+  │      • Valid JSON with non-empty job_type & handler_name (<= 64 chars) -> else 400
   │
   ├── 2. Fast-Path Redis Check: GET idemp:{key}
   │      HIT ──► Return 202 Accepted {"job_id": "...", "status": "...", "cached": true} (<1ms)
@@ -236,10 +239,11 @@ CREATE TABLE job_tasks (
     id            UUID        NOT NULL,
     job_id        UUID        NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
     handler_name  VARCHAR(64) NOT NULL,
-    status        TEXT        NOT NULL DEFAULT 'PENDING',
+    status        taskstatus  NOT NULL DEFAULT 'PENDING',
     payload       JSONB       NOT NULL DEFAULT '{}',
     retry_count   INTEGER     NOT NULL DEFAULT 0,
     max_retries   INTEGER     NOT NULL DEFAULT 3,
+    next_run_at   TIMESTAMPTZ,
     locked_by     VARCHAR(64),
     heartbeat_at  TIMESTAMPTZ,
     last_error    TEXT,
@@ -249,8 +253,8 @@ CREATE TABLE job_tasks (
 ) PARTITION BY RANGE (created_at);
 ```
 
-- **Partition Key**: `created_at`. Under PostgreSQL declarative partitioning, the partition key must be part of the primary key.
-- **Partition Granularity**: Monthly ranges (`job_tasks_YYYY_MM`):
+- **Partition Key**: `created_at`. Under PostgreSQL declarative partitioning, the partition key must be part of the primary key (with an auxiliary `ix_job_tasks_id` index on `(id)` so single-row `WHERE id = $1` updates avoid sequential scans across partitions).
+- **Partition Granularity**: Monthly ranges (`job_tasks_2026_01` through `job_tasks_2027_06`):
   ```sql
   CREATE TABLE job_tasks_2026_10 PARTITION OF job_tasks
       FOR VALUES FROM ('2026-10-01') TO ('2026-11-01');
@@ -267,6 +271,8 @@ Because worker polling queries order by `created_at ASC` and filter on active st
 ```sql
 SELECT id, job_id, handler_name FROM job_tasks
 WHERE status = 'PENDING'
+  AND handler_name = ANY($2)
+  AND (next_run_at IS NULL OR next_run_at <= now())
 ORDER BY created_at ASC
 LIMIT 50
 FOR UPDATE SKIP LOCKED;
@@ -283,24 +289,25 @@ The worker plane operates on a polyglot cooperative model where both Go workers 
 
 The Go worker is optimized for high-volume, I/O-intensive task execution:
 
-1. **Batch Claim Loop**:
-   - Polls every 200 ms using `SELECT ... FOR UPDATE SKIP LOCKED` with a batch size of 50.
+1. **Handler-Filtered Batch Claim Loop**:
+   - Polls every 200 ms using `SELECT ... FOR UPDATE SKIP LOCKED` with `batchSize = 50`, filtering on `handler_name = ANY($2)` (`compute_handler`) and `next_run_at IS NULL OR next_run_at <= now()`.
    - Atomically updates claimed tasks to `status = 'RUNNING'`, setting `locked_by = worker_id` and `heartbeat_at = NOW()` in a single transaction.
 2. **Concurrency Limiter**:
    - Uses a channel semaphore (`sem := make(chan struct{}, 100)`) to restrict concurrent in-flight task execution to 100 simultaneous goroutines per worker instance.
-3. **Non-Blocking Heartbeat Ticker**:
-   - An independent goroutine runs `time.NewTicker(10 * time.Second)`.
-   - On each tick, it updates `heartbeat_at = NOW()` in PostgreSQL and extends the Redis lock TTL via `client.RenewLock(ctx, taskIDStr)`.
-   - Termination is signaled via `close(heartbeatDone)`, ensuring the ticker goroutine exits cleanly before lock release.
+3. **Owner-Fenced Heartbeat & Non-Blocking Backoff**:
+   - An independent goroutine runs `time.NewTicker(10 * time.Second)`, updating `heartbeat_at = NOW()` in PostgreSQL (`WHERE id=$1 AND status='RUNNING' AND locked_by=$2`) and extending the Redis lock TTL via Lua CAS `client.RenewLock(ctx, taskIDStr, workerID)`.
+   - Termination is signaled via `close(heartbeatDone)` and `<-ctx.Done()`.
+   - On failure with remaining retries, `FailTask` schedules `next_run_at` with exponential backoff + jitter and releases the worker slot and Redis lock immediately; on exhausted retries, it promotes to `DEAD_LETTER` and marks the parent job `FAILED`.
 4. **Isolated Termination Context**:
-   - When a task finishes or fails, status updates (`CompleteTask` or `FailTask`) execute under an independent `context.WithTimeout(context.Background(), 5*time.Second)`. This guarantees that in-flight tasks record their terminal state in PostgreSQL even if the parent application context receives a `SIGINT` or `SIGTERM`.
+   - When a task finishes or fails, status updates (`CompleteTask` or `FailTask`, fenced on `locked_by = workerID`) execute under a 5s `context.Background()` timeout, and `ReleaseLock` runs under a 3s `context.Background()` timeout so `SIGINT`/`SIGTERM` shutdown still cleans up PostgreSQL and Redis cleanly.
 
-### 5.2 Python Worker Sandbox (`src/engine/worker.py`)
+### 5.2 Python Worker & Combined Runner (`src/engine/worker.py`, `src/engine/runner.py`)
 
-The Python worker provides compatibility for complex workflow logic and external library dependencies:
-- Claims batches of 10 tasks via `SELECT ... FOR UPDATE SKIP LOCKED`.
-- Processes tasks concurrently via `asyncio.gather`.
-- Runs `_heartbeat_loop` alongside handler execution using `asyncio.wait_for(cancel_event.wait(), timeout=10.0)`.
+The Python worker provides compatibility for specialized handlers (`payment_handler`, `compute_handler`) and external library dependencies:
+- Claims batches of 10 ready tasks matching `HANDLERS.keys()` via `SELECT ... FOR UPDATE SKIP LOCKED`.
+- Runs `_heartbeat_loop` alongside handler execution using `asyncio.wait_for(cancel_event.wait(), timeout=10.0)` with DB ownership fencing and Lua CAS `lock.renew()`.
+- Invokes `await handler.rollback(task, payload)` on execution exceptions, schedules non-blocking `next_run_at` retries, and locks the row (`FOR UPDATE`) to fence completion/DLQ writes on `status == RUNNING` and `locked_by == self.worker_id`.
+- `src/engine/runner.py` runs schema initialization plus both `Worker` and `Watchdog` loops concurrently with graceful signal handling.
 
 ---
 
@@ -322,9 +329,9 @@ ok, err := c.rdb.SetNX(ctx, "lock:task:"+taskID, workerID, 60*time.Second).Resul
 ```
 If `ok == false`, another worker or watchdog holds an unexpired lease. The worker immediately abandons processing of that task.
 
-### 6.2 Atomic Compare-and-Swap (CAS) Release via Lua
+### 6.2 Atomic Compare-and-Swap (CAS) Renewal & Release via Lua
 
-When a worker completes a task, it must release the lock **only if it still owns it**:
+Both lock TTL extensions (`renewLockLua` / `RENEW_LOCK_LUA`) and releases (`releaseLockLua` / `RELEASE_LOCK_LUA`) execute atomically **only if the worker still owns the key**:
 
 ```lua
 if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -364,7 +371,7 @@ sequenceDiagram
     Watchdog->>DB: SELECT FOR UPDATE SKIP LOCKED (heartbeat_at < NOW() - 30s)
     Watchdog->>Redis: DEL lock:task:id (Forcible lock eviction)
     alt retry_count + 1 < max_retries
-        Watchdog->>DB: UPDATE job_tasks SET status='PENDING', retry_count=retry_count+1, locked_by=NULL
+        Watchdog->>DB: UPDATE job_tasks SET status='PENDING', retry_count=retry_count+1, next_run_at=NULL, locked_by=NULL
     else retry_count + 1 >= max_retries
         Watchdog->>DB: UPDATE job_tasks SET status='DEAD_LETTER', last_error='Watchdog: Heartbeat expired'
         Watchdog->>DB: UPDATE jobs SET status='FAILED'

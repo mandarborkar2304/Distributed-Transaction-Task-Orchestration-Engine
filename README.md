@@ -43,8 +43,8 @@ flowchart TD
     end
 
     subgraph WorkerPlane ["Worker Plane"]
-        GoWorkers["Go Worker Pool (cmd/worker)<br/>• Batch Claim (50 tasks): SKIP LOCKED<br/>• Autonomous time.NewTicker Heartbeats<br/>• Native Handlers (Compute / Payment)"]
-        PyWorkers["Python Worker Sandbox<br/>• Asyncio claim loop (10 tasks): SKIP LOCKED<br/>• Heartbeat coroutine (10s intervals)<br/>• Delegated Python Handlers"]
+        GoWorkers["Go Worker Pool (cmd/worker)<br/>• Batch Claim (50 tasks): SKIP LOCKED<br/>• Autonomous time.NewTicker Heartbeats<br/>• Handler-Filtered: compute_handler"]
+        PyWorkers["Python Worker & Runner (src/engine)<br/>• Asyncio claim loop (10 tasks): SKIP LOCKED<br/>• Heartbeat coroutine (10s Lua CAS)<br/>• Handlers: payment_handler, compute_handler"]
     end
 
     subgraph RecoveryPlane ["Observability & Recovery Plane"]
@@ -81,17 +81,19 @@ flowchart TD
 Both the Go Worker pool (`cmd/worker`) and Python Workers (`src/engine/worker.py`) interoperate concurrently over the same PostgreSQL `job_tasks` table without conflicts or double-processing:
 
 ```sql
-SELECT id, job_id, handler_name, status, payload, retry_count, max_retries
+SELECT id, job_id, handler_name, status, payload, retry_count, max_retries, next_run_at
 FROM job_tasks
 WHERE status = 'PENDING'
+  AND handler_name = ANY($2)
+  AND (next_run_at IS NULL OR next_run_at <= NOW())
 ORDER BY created_at ASC
 LIMIT 50
 FOR UPDATE SKIP LOCKED;
 ```
 
 - **Row-Level Mutual Exclusion**: PostgreSQL row locks prevent any two workers (Go or Python) from claiming the same task.
-- **Starvation & Queueing Elimination**: `SKIP LOCKED` skips rows currently locked by competing workers instantly, ensuring workers never block each other.
-- **Atomic Transition**: Claim and transition to `RUNNING` (with `locked_by = worker_id` and `heartbeat_at = NOW()`) occur in the same database transaction.
+- **Handler Isolation & Non-Blocking Backoff**: Workers only claim handlers registered in their runtime (`compute_handler` in Go; `payment_handler` / `compute_handler` in Python), and failed tasks schedule retries via `next_run_at` without blocking worker slots.
+- **Atomic Transition & Fencing**: Claim and transition to `RUNNING` (with `locked_by = worker_id` and `heartbeat_at = NOW()`) occur in the same database transaction; subsequent heartbeats, completions, and dead-letter updates fence on `status = 'RUNNING' AND locked_by = worker_id`.
 - **Secondary Redis Lock Lease**: Upon database claim, an atomic distributed lock lease is acquired in Redis (`SET lock:task:{id} {worker_id} NX EX 60`).
 
 ### 2. Two-Tier Idempotency — Zero Duplicate Ingestion
@@ -108,7 +110,7 @@ FOR UPDATE SKIP LOCKED;
 
 ### 3. Distributed Lock Compare-and-Swap (CAS) Protection
 
-Lock releases in both Go and Python runtimes utilize an atomic Lua script:
+Both lock TTL renewals and lock releases in Go and Python runtimes utilize atomic Lua scripts:
 
 ```lua
 if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -118,7 +120,7 @@ else
 end
 ```
 
-This guarantees that if Worker A stalls and its lease expires, and Worker B acquires the task, Worker A will not evict Worker B's active lock upon delayed completion.
+This guarantees that if Worker A stalls and its lease expires, and Worker B acquires the task, Worker A can neither extend nor evict Worker B's active lock upon delayed wake-up.
 
 ### 4. Cross-Runtime Watchdog Reaper & DLQ Promotion
 
@@ -157,7 +159,7 @@ All metrics are anchored in reproducible runs against live containerized service
 | **Tested User Keyspace** | 500 static keys | **20,000,000 synthetic keys** | Enterprise 20M+ footprint |
 | **Idempotency Cache Hit Rate** | 70.64% | **65.68%** | Fast-path sub-millisecond hit |
 | **Queue Draining Speed** | ~40 tasks/s | **560 tasks/s (2 Go workers)** | **14x faster queue drain** |
-| **Automated Test Validation** | 14/14 Pytest passed | **100% Go tests passed (`-race`)** | Zero race conditions |
+| **Automated Test Validation** | 20/20 Pytest passed | **9/9 Go tests passed (`-race`)** | Zero race conditions |
 
 ### Hardened Stress Battery (1,500 VUs & Collision Chaos)
 
@@ -188,21 +190,26 @@ Experience the dual-plane architecture, real-time 60 FPS directed spline particl
 #### Prerequisites
 
 - Docker & Docker Compose
-- Go 1.22+ (or Go 1.27+ toolchain)
+- Go 1.27+
 - Python 3.11+
 
-#### Launch Infrastructure Services
+#### Launch Full Stack (Docker Compose)
+
+```bash
+docker compose up -d --build
+```
+
+Or start infrastructure only (`postgres`, `redis`, `prometheus`) for local Go/Python development:
 
 ```bash
 docker compose up -d postgres redis prometheus
-# Or using legacy docker-compose:
-# docker-compose up -d postgres redis prometheus
 ```
 
 This provisions:
 - **PostgreSQL 16**: `localhost:5432` (`orchestrator` / `postgres:postgres`, max 500 connections)
 - **Redis 7**: `localhost:6379` (LRU memory eviction policy)
 - **Prometheus**: `localhost:9090` (scraping `:8080/metrics` and `:8000/metrics`)
+- **Go Gateway & Go Worker** (`:8080`), **Python API** (`:8000`), and **Python Worker + Watchdog** (`src.engine.runner`) when running the full stack
 
 Initialize database schema via SQLAlchemy metadata:
 ```bash
@@ -248,33 +255,12 @@ uvicorn src.main:app --host 0.0.0.0 --port 8000 --workers 2
 cd services/gateway
 DATABASE_DSN="postgres://postgres:postgres@localhost:5432/orchestrator" \
 REDIS_ADDR="localhost:6379" \
-WORKER_CONCURRENCY=10 \
-BATCH_SIZE=50 \
 go run ./cmd/worker/
 ```
 
-**Python Worker Sandbox:**
+**Python Worker & Watchdog Runner:**
 ```bash
-python -c "
-import asyncio
-from src.engine.worker import Worker
-
-async def main():
-    workers = [Worker(batch_size=10) for _ in range(4)]
-    await asyncio.gather(*[w.start() for w in workers])
-
-asyncio.run(main())
-"
-```
-
-**Python Watchdog Reaper:**
-```bash
-python -c "
-import asyncio
-from src.engine.watchdog import Watchdog
-
-asyncio.run(Watchdog(interval=15, timeout=30).start())
-"
+python -m src.engine.runner
 ```
 
 #### Submit an Idempotent Job
@@ -347,28 +333,29 @@ pytest tests/ -v
 ```
 services/gateway/              # High-Throughput Go Acceleration Layer
 ├── cmd/
-│   ├── gateway/main.go        # HTTP Ingestion Gateway (goroutines, pgxpool, go-redis)
+│   ├── gateway/main.go        # HTTP Ingestion Gateway (POST/GET /v1/jobs, /demo, /metrics)
 │   └── worker/main.go         # Go Worker claim loop (SKIP LOCKED, Redis locks, tickers)
 ├── internal/
-│   ├── cache/cache.go         # Redis fast-path idempotency & Lua CAS lock
-│   ├── db/db.go               # pgxpool connection pool (150 max conns), outbox SQL
-│   ├── idempotency/           # Fast-path handler & 100-goroutine collision test
+│   ├── cache/cache.go         # Redis fast-path idempotency & Lua CAS renew/release locks
+│   ├── db/db.go               # pgxpool connection pool (150 max conns), fenced outbox SQL
+│   ├── idempotency/           # Ingestion/lookup handlers, body/length bounds & tests
 │   ├── metrics/metrics.go     # Prometheus metrics (requests, latency, hits)
 │   ├── model/model.go         # Domain types mirroring PostgreSQL schema
-│   └── worker/                # Worker pool, batch claims, and ticker heartbeat tests
+│   └── worker/                # Worker pool, handler filtering, fencing, & backoff tests
 ├── Dockerfile.gateway         # Multi-stage scratch build (~15MB image)
 └── go.mod, go.sum
 
 src/                           # Python Coordination & Admin Layer
 ├── config.py                  # Pydantic settings (DATABASE_URL, REDIS_URL)
 ├── database.py                # Async SQLAlchemy engine (pool_size=25, max_overflow=50)
-├── main.py                    # FastAPI app + Prometheus /metrics mount
+├── main.py                    # FastAPI app + /health + /demo + Prometheus /metrics
 ├── models.py                  # Job + JobTask ORM models, indexes, enums
-├── redis_client.py            # Redis client + RedisDistributedLock (Lua CAS)
+├── redis_client.py            # Redis client + RedisDistributedLock (Lua CAS renew/release)
 ├── api/
 │   └── routes.py              # POST /v1/jobs, GET /v1/jobs/{job_id}
 ├── engine/
-│   ├── worker.py              # Async worker: SKIP LOCKED + heartbeat + backoff
+│   ├── runner.py              # Combined Worker + Watchdog daemon entrypoint
+│   ├── worker.py              # Async worker: SKIP LOCKED, fencing, non-blocking backoff, rollback
 │   ├── watchdog.py            # Heartbeat reaper + DLQ promotion
 │   └── handlers/
 │       ├── base.py            # Abstract BaseHandler
@@ -376,6 +363,11 @@ src/                           # Python Coordination & Admin Layer
 │       └── compute.py         # ComputeTaskHandler
 └── observability/
     └── metrics.py             # Prometheus counters, histograms
+
+web/                           # Interactive Visualizer & Simulation Console
+├── index.html                 # Dashboard markup (served at /demo & GitHub Pages)
+├── styles.css                 # Minimalist dark elevation styling
+└── app.js                     # Canvas spline particle engine & live :8080/metrics poller
 
 tests/
 ├── conftest.py                # Live PostgreSQL + Redis fixtures, DB clean hooks
@@ -405,7 +397,7 @@ docs/
 
 | Component | Technology | Role |
 |---|---|---|
-| **Ingestion Engine** | Go 1.22+ (goroutines + `pgxpool/v5`) | Sub-millisecond HTTP ingestion, raw binary outbox writes |
+| **Ingestion Engine** | Go 1.27+ (goroutines + `pgxpool/v5`) | Sub-millisecond HTTP ingestion, raw binary outbox writes |
 | **Worker Engine** | Go + Python Asyncio | Dual-runtime queue claiming via `SELECT ... FOR UPDATE SKIP LOCKED` |
 | **Database** | PostgreSQL 16-Alpine | ACID outbox, row-level locks, declarative range partitioning |
 | **Cache & Locks** | Redis 7-Alpine | Fast-path idempotency caching, distributed lock leases with Lua CAS |
